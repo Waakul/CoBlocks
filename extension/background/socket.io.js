@@ -411,12 +411,12 @@
       obj.clearTimeoutFn = globalThisShim.clearTimeout.bind(globalThisShim);
     }
   }
-  var BASE64_OVERHEAD = 1.33;
   function byteLength(obj) {
+    var _a;
     if (typeof obj === "string") {
       return utf8Length(obj);
     }
-    return Math.ceil((obj.byteLength || obj.size) * BASE64_OVERHEAD);
+    return Math.ceil(((_a = obj.byteLength) !== null && _a !== void 0 ? _a : obj.size) / 3) * 4;
   }
   function utf8Length(str) {
     let c = 0, length = 0;
@@ -456,7 +456,7 @@
     let pairs = qs.split("&");
     for (let i = 0, l = pairs.length; i < l; i++) {
       let pair = pairs[i].split("=");
-      qry[decodeURIComponent(pair[0])] = decodeURIComponent(pair[1]);
+      qry[decodeURIComponent(pair[0])] = decodeURIComponent(pair.slice(1).join("="));
     }
     return qry;
   }
@@ -682,13 +682,8 @@
      * @protected
      */
     doClose() {
-      const close = () => {
+      if (this.readyState === "open") {
         this.write([{ type: "close" }]);
-      };
-      if ("open" === this.readyState) {
-        close();
-      } else {
-        this.once("open", close);
       }
     }
     /**
@@ -984,7 +979,7 @@
       const protocols = this.opts.protocols;
       const opts = isReactNative ? {} : pick(this.opts, "agent", "perMessageDeflate", "pfx", "key", "passphrase", "cert", "ca", "ciphers", "rejectUnauthorized", "localAddress", "protocolVersion", "origin", "maxPayload", "family", "checkServerIdentity");
       if (this.opts.extraHeaders) {
-        opts.headers = this.opts.extraHeaders;
+        opts.headers = Object.assign({}, this.opts.extraHeaders);
       }
       try {
         this.ws = this.createSocket(uri, protocols, opts);
@@ -1200,6 +1195,7 @@
   // node_modules/engine.io-client/build/esm/socket.js
   var withEventListeners = typeof addEventListener === "function" && typeof removeEventListener === "function";
   var OFFLINE_EVENT_LISTENERS = [];
+  var MAX_TIMER_DELAY = 2147483647;
   if (withEventListeners) {
     addEventListener("offline", () => {
       OFFLINE_EVENT_LISTENERS.forEach((listener) => listener());
@@ -1379,14 +1375,15 @@
               cleanup();
               this.setTransport(transport);
               transport.send([{ type: "upgrade" }]);
+              this.upgrading = false;
               this.emitReserved("upgrade", transport);
               transport = null;
-              this.upgrading = false;
               this.flush();
             });
           } else {
             const err = new Error("probe error");
             err.transport = transport.name;
+            freezeTransport();
             this.emitReserved("upgradeError", err);
           }
         });
@@ -1444,6 +1441,9 @@
      * @private
      */
     onOpen() {
+      if (this.readyState === "closing" && this.writeBuffer.length === 0) {
+        return this._doClose();
+      }
       this.readyState = "open";
       _Socket.priorWebsocketSuccess = "websocket" === this.transport.name;
       this.emitReserved("open");
@@ -1512,7 +1512,7 @@
      */
     _resetPingTimeout() {
       this.clearTimeoutFn(this._pingTimeoutTimer);
-      const delay = this._pingInterval + this._pingTimeout;
+      const delay = Math.min(this._pingInterval + this._pingTimeout, MAX_TIMER_DELAY);
       this._pingTimeoutTime = Date.now() + delay;
       this._pingTimeoutTimer = this.setTimeoutFn(() => {
         this._onClose("ping timeout");
@@ -1594,26 +1594,10 @@
       }
       return hasExpired;
     }
-    /**
-     * Sends a message.
-     *
-     * @param {String} msg - message.
-     * @param {Object} options.
-     * @param {Function} fn - callback function.
-     * @return {Socket} for chaining.
-     */
     write(msg, options, fn) {
       this._sendPacket("message", msg, options, fn);
       return this;
     }
-    /**
-     * Sends a message. Alias of {@link Socket#write}.
-     *
-     * @param {String} msg - message.
-     * @param {Object} options.
-     * @param {Function} fn - callback function.
-     * @return {Socket} for chaining.
-     */
     send(msg, options, fn) {
       this._sendPacket("message", msg, options, fn);
       return this;
@@ -1634,7 +1618,7 @@
       }
       if ("function" === typeof options) {
         fn = options;
-        options = null;
+        options = {};
       }
       if ("closing" === this.readyState || "closed" === this.readyState) {
         return;
@@ -1656,36 +1640,42 @@
      * Closes the connection.
      */
     close() {
-      const close = () => {
-        this._onClose("forced close");
-        this.transport.close();
-      };
       const cleanupAndClose = () => {
         this.off("upgrade", cleanupAndClose);
         this.off("upgradeError", cleanupAndClose);
-        close();
+        this._doClose();
       };
       const waitForUpgrade = () => {
         this.once("upgrade", cleanupAndClose);
         this.once("upgradeError", cleanupAndClose);
       };
       if ("opening" === this.readyState || "open" === this.readyState) {
+        const wasOpening = this.readyState === "opening";
         this.readyState = "closing";
         if (this.writeBuffer.length) {
           this.once("drain", () => {
             if (this.upgrading) {
               waitForUpgrade();
             } else {
-              close();
+              this._doClose();
             }
           });
         } else if (this.upgrading) {
           waitForUpgrade();
+        } else if (wasOpening) {
         } else {
-          close();
+          this._doClose();
         }
       }
       return this;
+    }
+    /**
+     * Internal close logic - closes the transport and notifies listeners.
+     *
+     * @private
+     */
+    _doClose() {
+      this._onClose("forced close");
     }
     /**
      * Called upon transport error
@@ -1694,6 +1684,9 @@
      */
     _onError(err) {
       _Socket.priorWebsocketSuccess = false;
+      if (this.readyState === "closing") {
+        return this._doClose();
+      }
       if (this.opts.tryAllTransports && this.transports.length > 1 && this.readyState === "opening") {
         this.transports.shift();
         return this._open();
