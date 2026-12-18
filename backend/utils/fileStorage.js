@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import sanitize from 'sanitize-filename';
 
 import { saveRecent } from './recentUsers.js';
+import { isScratchProjectJson } from './projectSnapshot.js';
 import {
     deleteRedundantJson,
     readRedundantJson,
@@ -40,7 +41,7 @@ function recoveryKind(directory) {
 function serializeEntry(key, value) {
     const filename = sanitize(String(key));
     const json = JSON.stringify(value);
-    if (!filename || json.length > MAX_JSON_LENGTH) return null;
+    if (!filename || !json || json.length > MAX_JSON_LENGTH) return null;
     return { filename, json };
 }
 
@@ -51,8 +52,32 @@ function saveRecoveryCopy(directory, filename, json) {
     }
 }
 
+// Separate from rotating mirrors: unlinking must never prune this project archive.
+export function archiveProjectRecord(project, options = {}) {
+    const directory = options.directory || 'storage/project-archives';
+    const record = typeof project?.toJSON === 'function' ? project.toJSON() : project;
+    if (!record?.id || !record.projectJson) throw new Error('Cannot archive an invalid project.');
+    const contents = JSON.stringify({ archivedAt: new Date().toISOString(), reason: options.reason || 'collaboration-unlinked', project: record });
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    const filename = path.join(directory, `${sanitize(String(record.id))}-${Date.now()}-${randomUUID()}.json`);
+    const temporary = `${filename}.tmp`;
+    try {
+        const fd = fs.openSync(temporary, 'wx', 0o600);
+        try { fs.writeFileSync(fd, contents); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+        fs.renameSync(temporary, filename);
+        const directoryFd = fs.openSync(directory, 'r');
+        try { fs.fsyncSync(directoryFd); } finally { fs.closeSync(directoryFd); }
+    } catch (error) {
+        try { fs.rmSync(temporary, { force: true }); } catch { /* preserve original failure */ }
+        throw error;
+    }
+    return filename;
+}
+
 export function initializeStorageRecovery() {
-    const projects = seedAndRecoverDirectory(projectStoragePath, 'projects');
+    const projects = seedAndRecoverDirectory(projectStoragePath, 'projects', {
+        validator: value => value?.project && isScratchProjectJson(value.projectJson),
+    });
     const scratchprojects = seedAndRecoverDirectory(projectLinksPath, 'scratchprojects');
     const users = seedAndRecoverDirectory(usersPath, 'users');
     const recovered = projects.recovered + scratchprojects.recovered + users.recovered;
@@ -88,7 +113,12 @@ export function saveMapToFolder(records, directory) {
         return false;
     }
 
-    fs.mkdirSync(directory, { recursive: true });
+    try {
+        fs.mkdirSync(directory, { recursive: true });
+    } catch (error) {
+        console.error(`Could not create storage directory ${directory}:`, error);
+        return false;
+    }
     let success = true;
 
     for (const [key, value] of Object.entries(records)) {
@@ -102,9 +132,14 @@ export function saveMapToFolder(records, directory) {
         const destination = path.join(directory, entry.filename);
         const temporary = `${destination}.${randomUUID()}.tmp`;
         try {
-            fs.writeFileSync(temporary, entry.json);
+            const fd = fs.openSync(temporary, 'wx', 0o600);
+            try {
+                fs.writeFileSync(fd, entry.json);
+                fs.fsyncSync(fd);
+            } finally {
+                fs.closeSync(fd);
+            }
             fs.renameSync(temporary, destination);
-            saveRecoveryCopy(directory, entry.filename, entry.json);
         } catch (error) {
             try {
                 fs.rmSync(temporary, { force: true });
@@ -113,39 +148,14 @@ export function saveMapToFolder(records, directory) {
             }
             console.error(`Could not save ${destination}:`, error);
             success = false;
-        }
-    }
-
-    return success;
-}
-
-export async function saveMapToFolderAsync(records, directory) {
-    if (!records) {
-        console.error(`Cannot save an empty record map to ${directory}.`);
-        return false;
-    }
-
-    await fsp.mkdir(directory, { recursive: true });
-    let success = true;
-
-    for (const [key, value] of Object.entries(records)) {
-        const entry = serializeEntry(key, value);
-        if (!entry) {
-            console.error(`Skipped invalid or oversized record: ${key}`);
-            success = false;
             continue;
         }
-
-        const destination = path.join(directory, entry.filename);
-        const temporary = `${destination}.${randomUUID()}.tmp`;
+        // The primary rename committed the write. Report mirror errors
+        // separately so callers do not roll back state only in memory.
         try {
-            await fsp.writeFile(temporary, entry.json);
-            await fsp.rename(temporary, destination);
             saveRecoveryCopy(directory, entry.filename, entry.json);
         } catch (error) {
-            await fsp.rm(temporary, { force: true }).catch(() => {});
-            console.error(`Could not save ${destination}:`, error);
-            success = false;
+            console.error(`Could not update recovery copy for ${destination}:`, error);
         }
     }
 

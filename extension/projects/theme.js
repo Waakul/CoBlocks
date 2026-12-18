@@ -4,7 +4,7 @@ function loadTheme(theme) {
     link.href = theme + '-colors.css';
     document.head.appendChild(link);
 
-    document.querySelector('#switch-theme').src = `../img/icons/${theme}-switch.svg`;
+    document.querySelector('#switch-theme img').src = `../img/icons/${theme}-switch.svg`;
 }
 
 function toggleTheme() {

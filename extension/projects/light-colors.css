@@ -1,14 +1,1 @@
-*{
-    --BG: #f7f9fd;
-    --Text: #2c2c2c;
-    --Supplementary: rgba(255, 255, 255, 0.29);
-    --Sub: rgba(255, 255, 255, 0.611);
-    --Sub-Semi: rgba(255, 255, 255, 0.4);
-    --button-large-stroke: rgba(255, 255, 255, 0.58);
-    --button-large: linear-gradient(120deg, #ffd45c 0%, #ffe89a 100%);
-    --switch-enabled: linear-gradient(116deg, #ffd45c 0%, #8da2ca 100%);
-}
-
-#link-uptime img {
-    filter: brightness(0.7);
-}
+:root { color-scheme: light; }

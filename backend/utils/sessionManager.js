@@ -1,15 +1,15 @@
 import fs from 'fs';
-import fsp from 'fs/promises';
 import path from 'path';
 import sanitize from 'sanitize-filename';
-import { deleteRecoveryCopies, projectStoragePath, lastIdPath, readRecoveryCopy, saveMapToFolder, saveMapToFolderAsync, projectLinksPath } from './fileStorage.js';
+import { archiveProjectRecord, deleteRecoveryCopies, projectStoragePath, lastIdPath, readRecoveryCopy, saveMapToFolder, projectLinksPath } from './fileStorage.js';
 import { countPopup, countRecent, countRecentRealtime, countRecentShared, countUniquePopup } from './recentUsers.js';
 import { getAuthStats } from './scratch-auth.js';
 import { numWithCreds, numWithoutCreds } from './scratch-auth.js';
 import { scratchLinkConflicts } from './projectAccess.js';
-import { isScratchProjectJson } from './projectSnapshot.js';
+import { isScratchProjectJson, countProjectBlocks, snapshotDropsCode } from './projectSnapshot.js';
 
 const OFFLOAD_DELAY_MS = 45_000;
+const CHECKPOINT_DELAY_MS = 5_000;
 
 class ProjectHistory {
     // A change version is the state after applying that change. jsonVersion is
@@ -34,32 +34,13 @@ class ProjectHistory {
     }
 
     recordChange(change) {
-        this.trimCostumeEdits(change);
         this.changes.push(change);
         this.version++;
         this.lastTime = Date.now();
     }
 
-    trimCostumeEdits(newChange) {
-        if (newChange.meta === 'vm.updateBitmap' || newChange.meta === 'vm.updateSvg') {
-            const target = newChange.target;
-            const costumeIndex = newChange.costumeIndex;
-            const limit = 20;
-            for (let i = this.changes.length - 1; i >= 0 && i >= this.changes.length - limit; i--) {
-                const change = this.changes[i];
-                const spn = change?.data?.name;
-                if (spn === 'reordercostume' || spn === 'renamesprite') break;
-                if ((change.meta === 'vm.updateBitmap' || change.meta === 'vm.updateSvg')
-                    && change.target === target
-                    && change.costumeIndex === costumeIndex) {
-                    this.changes[i] = { meta: 'version++' };
-                }
-            }
-        }
-    }
-
     getChangesSinceVersion(lastVersion) {
-        return this.changes.slice(Math.max(0, lastVersion - this.getIndexZeroVersion()));
+        return this.changes.slice(Math.max(0, lastVersion - this.getIndexZeroVersion() + 1));
     }
     getIndexZeroVersion() {
         return this.version - this.changes.length + 1;
@@ -191,6 +172,10 @@ class CollaborativeProject {
             }
         });
         ret.project = ProjectHistory.fromJSON(json.project);
+        // Legacy constructors labelled the untouched snapshot 0 even though
+        // the first recorded edit was also version 0. Such a snapshot could
+        // never have been updated at version 0 (scratchSavedJSON rejected it).
+        if (ret.jsonVersion === 0 && (ret.project.version === -1 || ret.project.getIndexZeroVersion() === 0)) ret.jsonVersion = -1;
         ret.session = new ProjectSession(ret.project, ret.id);
         return ret;
     }
@@ -204,7 +189,7 @@ class CollaborativeProject {
     // most recently saved json
     projectJson;
     // json version
-    jsonVersion = 0;
+    jsonVersion = -1;
 
     // // most up to date scratch project id
     scratchId;
@@ -274,10 +259,12 @@ class CollaborativeProject {
     }
 
     scratchSavedJSON(json, version) {
-        if (version <= this.jsonVersion) return;
+        if (!isScratchProjectJson(json) || !Number.isSafeInteger(version) || version <= this.jsonVersion || version > this.project.version) return false;
+        if (countProjectBlocks(this.projectJson) > 0 && countProjectBlocks(json) === 0) return false;
         this.projectJson = json;
         this.jsonVersion = version;
         this.trimChanges();
+        return true;
     }
 
     linkProject(scratchId, owner) {
@@ -329,7 +316,8 @@ export default class SessionManager {
 
     // In-memory CoBlocks projects keyed by project ID.
     projects = {};
-    socketMap = {};
+    socketMap = Object.create(null);
+    pendingCheckpoints = new Map();
 
     lastId = 0;
 
@@ -337,72 +325,32 @@ export default class SessionManager {
         SessionManager.inst = this;
     }
 
-    offloadStaleProjects() {
-        Object.entries(this.projects).forEach(entry => {
-            const project = entry[1];
-            const id = entry[0];
-            if (Object.keys(project.session.connectedClients).length === 0) {
-                project.project.trimChanges(20);
-                this.offloadProject(id);
-            }
-        });
-    }
     finalSaveAllProjects() {
-        Object.entries(this.projects).forEach(entry => {
-            const project = entry[1];
-            project.trimChanges();
-        });
-        if (saveMapToFolder(this.projects, projectStoragePath)) this.projects = {};
+        for (const project of Object.values(this.projects)) project.trimChanges();
+        return saveMapToFolder(this.projects, projectStoragePath);
     }
-    async finalSaveAllProjectsAsync() {
-        Object.entries(this.projects).forEach(entry => {
-            const project = entry[1];
-            project.trimChanges();
-        });
-        if (await saveMapToFolderAsync(this.projects, projectStoragePath)) this.projects = {};
-    }
-    async offloadStaleProjectsAsync() {
-        for (const entry of Object.entries(this.projects)) {
-            const project = entry[1];
-            const id = entry[0];
-            if (Object.keys(project.session.connectedClients).length === 0) {
-                project.project.trimChanges(20);
-                await this.offloadProjectAsync(id);
-            }
-        }
-    }
+
     offloadProjectIfStale(id) {
         const project = this.projects[id];
-        if (!project) { return; }
-        if (Object.keys(project.session.connectedClients).length === 0) {
-            project.trimChanges();
-            this.offloadProject(id);
-        } else {
+        if (!project) return;
+        if (Object.keys(project.session.connectedClients).length) {
+            this.renewOffloadTimeout(id);
+        } else if (!this.offloadProject(id)) {
             this.renewOffloadTimeout(id);
         }
     }
+
     offloadProject(id) {
-        try {
-            this.projects[id]?.trimChanges();
-            const projectsToSave = {};
-            projectsToSave[id] = this.projects[id];
-            if (projectsToSave[id]) { // only save it if there is actual data to save
-                if (!saveMapToFolder(projectsToSave, projectStoragePath)) return;
-            }
-            delete this.projects[id];
-        } catch (e) { console.error(e); }
+        const project = this.projects[id];
+        if (!project) return true;
+        project.trimChanges();
+        if (!this.persistProject(id)) return false;
+        delete this.projects[id];
+        clearTimeout(this.offloadTimeoutIds[id]);
+        delete this.offloadTimeoutIds[id];
+        return true;
     }
-    async offloadProjectAsync(id) {
-        try {
-            const projectsToSave = {};
-            const project = this.projects[id];
-            projectsToSave[id] = project;
-            if (projectsToSave[id]) { // only save it if there is actual data to save
-                if (!await saveMapToFolderAsync(projectsToSave, projectStoragePath)) return;
-            }
-            if (project && this.projects[id] === project && !Object.keys(project.session.connectedClients).length) delete this.projects[id];
-        } catch (e) { console.error(e); }
-    }
+
     reloadProject(id) {
         id = sanitize(id + '');
         const filename = projectStoragePath + path.sep + id;
@@ -413,7 +361,7 @@ export default class SessionManager {
                 let json;
                 try {
                     json = JSON.parse(file);
-                    if (!isScratchProjectJson(json?.projectJson)) throw new Error('Invalid Scratch project snapshot');
+                    if (String(json?.id) !== id || !isScratchProjectJson(json?.projectJson)) throw new Error('Invalid Scratch project snapshot');
                     CollaborativeProject.fromJSON(json);
                 } catch {
                     const recovered = readRecoveryCopy(projectStoragePath, id, value => value?.project && isScratchProjectJson(value?.projectJson) && String(value?.id) === String(id));
@@ -429,43 +377,26 @@ export default class SessionManager {
             }
         }
     }
-    async reloadProjectAsync(id) {
-
-        id = sanitize(id + '');
-        if (!(id in this.projects)) {
-            try {
-
-                let file;
-                try { file = await fsp.readFile(projectStoragePath + path.sep + id); } catch { file = null; }
-                let json;
-                try {
-                    json = JSON.parse(file);
-                    if (!isScratchProjectJson(json?.projectJson)) throw new Error('Invalid Scratch project snapshot');
-                    CollaborativeProject.fromJSON(json);
-                } catch {
-                    const recovered = readRecoveryCopy(projectStoragePath, id, value => value?.project && isScratchProjectJson(value?.projectJson) && String(value?.id) === String(id));
-                    if (!recovered) return;
-                    json = JSON.parse(recovered);
-                    saveMapToFolder({ [id]: json }, projectStoragePath);
-                    console.warn(`Recovered CoBlocks project ${id} from a redundant copy.`);
-                }
-                const project = CollaborativeProject.fromJSON(json);
-                this.projects[id] = project;
-            } catch (e) {
-                console.error('reloadProject: couldn\'t read project with id: ' + id + '. err msg: ', e);
-            }
-        }
-    }
-
-    linkProject(id, scratchId, owner, version) {
+    linkProject(id, scratchId, owner) {
         const project = this.getProject(id);
         if (!project) return { ok: false, error: 'Project not found.' };
         const existingEntry = this.getScratchProjectEntry(scratchId);
         if (scratchLinkConflicts(existingEntry, id)) {
-            return { ok: false, conflict: true, error: 'This Scratch project is already linked to another CoBlocks project.' };
+            const existingProject = this.getProject(existingEntry.lsId);
+            if (this.hasScratchProjectLink(existingProject, scratchId, existingEntry.owner)) {
+                return { ok: false, conflict: true, error: 'This Scratch project is already linked to another CoBlocks project.' };
+            }
+            this.deleteScratchProjectEntry(scratchId, existingEntry.lsId);
         }
-        project.linkProject(scratchId, owner, version);
+        const previousLinks = [...project.linkedWith];
+        project.linkProject(scratchId, owner);
+        if (!this.persistProject(project.id)) {
+            project.linkedWith = previousLinks;
+            return { ok: false, error: 'Could not save project changes.' };
+        }
         if (!this.makeScratchProjectEntry(scratchId, owner, id)) {
+            project.linkedWith = previousLinks;
+            if (!this.persistProject(project.id)) console.error(`Could not roll back the Scratch link for project ${id}.`);
             return { ok: false, error: 'Could not save the Scratch project link.' };
         }
         return { ok: true };
@@ -473,15 +404,17 @@ export default class SessionManager {
 
     // constructor(owner,scratchId,json,lsId,title) {
     newProject(owner, scratchId, json, title) {
-        if (this.doesScratchProjectEntryExist(scratchId)) {
-            const entry = this.getScratchProjectEntry(scratchId);
-            const existingProject = entry?.lsId ? this.getProject(entry.lsId) : null;
-            if (existingProject) return existingProject;
-            this.deleteScratchProjectEntry(scratchId, entry?.lsId);
+        const entry = this.getScratchProjectEntry(scratchId);
+        if (entry) {
+            const existingProject = this.getProject(entry.lsId);
+            if (this.hasScratchProjectLink(existingProject, scratchId, entry.owner)) return existingProject;
+            this.deleteScratchProjectEntry(scratchId, entry.lsId);
         }
         const id = String(this.getNextId());
         const project = new CollaborativeProject(owner, scratchId, json, id, title);
+        if (!saveMapToFolder({ [id]: project }, projectStoragePath)) return null;
         this.projects[id] = project;
+        this.renewOffloadTimeout(id);
         if (!this.makeScratchProjectEntry(scratchId, owner, id)) {
             delete this.projects[id];
             return null;
@@ -492,7 +425,7 @@ export default class SessionManager {
 
     join(socket, id, username) {
         const project = this.getProject(id);
-        if (!project) return false;
+        if (!project || project.owner === '') return false;
         const socketIdentity = this.socketMap[socket.id]?.username;
         if (socketIdentity && String(socketIdentity).toLowerCase() !== String(username).toLowerCase()) return false;
         const normalizedUsername = String(username).toLowerCase();
@@ -522,7 +455,7 @@ export default class SessionManager {
         if (socket.id in this.socketMap && !voidMap) {
             const array = this.socketMap[socket.id].projects;
 
-            const index = array.indexOf(id);
+            const index = array.findIndex(projectId => String(projectId) === String(id));
             if (index > -1) {
                 array.splice(index, 1);
             }
@@ -565,7 +498,20 @@ export default class SessionManager {
     }
 
     projectChange(lsId, data, socket) {
-        this.getProject(lsId)?.session.onProjectChange(socket, data.msg);
+        const project = this.getProject(lsId);
+        if (!project) return;
+        project.session.onProjectChange(socket, data.msg);
+        this.scheduleProjectCheckpoint(project.id);
+    }
+
+    scheduleProjectCheckpoint(id) {
+        if (this.pendingCheckpoints.has(id)) return;
+        const timer = setTimeout(() => {
+            this.pendingCheckpoints.delete(id);
+            if (this.projects[id] && !this.persistProject(id)) this.scheduleProjectCheckpoint(id);
+        }, CHECKPOINT_DELAY_MS);
+        this.pendingCheckpoints.set(id, timer);
+        timer.unref();
     }
 
     getVersion(lsId) {
@@ -586,51 +532,74 @@ export default class SessionManager {
         } catch (e) { console.error(e); }
     }
 
-    attachScratchProject(scratchId, owner, projectId) {
-        this.makeScratchProjectEntry(scratchId, owner, projectId);
-    }
-
-    offloadTimeoutIds = {};
+    offloadTimeoutIds = Object.create(null);
     renewOffloadTimeout(lsId) {
         clearTimeout(this.offloadTimeoutIds[lsId]);
         delete this.offloadTimeoutIds[lsId];
-        const timeout = setTimeout(() => { this.offloadProjectIfStale(lsId); }, OFFLOAD_DELAY_MS);
+        const timeout = setTimeout(() => {
+            delete this.offloadTimeoutIds[lsId];
+            this.offloadProjectIfStale(lsId);
+        }, OFFLOAD_DELAY_MS);
+        timeout.unref();
         this.offloadTimeoutIds[lsId] = timeout;
 
     }
 
     getProject(lsId) {
-        this.renewOffloadTimeout(lsId);
+        if (!/^\d{1,20}$/.test(String(lsId))) return;
         this.reloadProject(lsId);
-        return this.projects[lsId];
-    }
-    async getProjectAsync(lsId) {
-        this.renewOffloadTimeout(lsId);
-        await this.reloadProjectAsync(lsId);
-        return this.projects[lsId];
+        const project = this.projects[lsId];
+        if (project) this.renewOffloadTimeout(lsId);
+        return project;
     }
     shareProject(id, user) {
         const project = this.getProject(id);
-        if (!project) { return; }
-        const normalizedUser = String(user).toLowerCase();
-        if (!project.sharedWith.some(name => String(name).toLowerCase() === normalizedUser)) project.sharedWith.push(user);
+        if (!project) return false;
+        if (project.isSharedWithCaseless(user)) return true;
+        const previous = project.sharedWith;
+        project.sharedWith = [...previous, user];
+        if (this.persistProject(project.id)) return true;
+        project.sharedWith = previous;
+        return false;
     }
+
+    archiveProject(project, options) {
+        return archiveProjectRecord(project, options);
+    }
+
     unshareProject(id, user) {
         const project = this.getProject(id);
         if (!project) { return; }
+        // Archive the complete pre-unlink state before changing access or links.
+        this.archiveProject(project);
 
-        project.linkedWith.filter(proj => proj.owner.toLowerCase() === user.toLowerCase()).forEach(proj => {
-            project.linkedWith.splice(project.linkedWith.indexOf(proj), 1);
-            this.deleteScratchProjectEntry(proj.scratchId, project.id);
-        });
-
-        if (project.owner.toLowerCase() === user.toLowerCase()) {
-            project.owner = project.sharedWith[0] ? project.sharedWith[0] : '';
+        const original = { owner: project.owner, sharedWith: project.sharedWith, linkedWith: project.linkedWith, collaborationInvite: project.collaborationInvite };
+        const normalizedUser = String(user).toLowerCase();
+        const removedLinks = project.linkedWith.filter(link => String(link.owner).toLowerCase() === normalizedUser);
+        project.linkedWith = project.linkedWith.filter(proj => !removedLinks.includes(proj));
+        project.sharedWith = project.sharedWith.filter(name => String(name).toLowerCase() !== normalizedUser);
+        if (String(project.owner).toLowerCase() === normalizedUser) {
+            project.owner = project.sharedWith[0] || '';
+            project.collaborationInvite = null;
+            project.sharedWith = project.sharedWith.filter(name => String(name).toLowerCase() !== project.owner.toLowerCase());
         }
-
-        const userIndex = project.sharedWith.findIndex(name => String(name).toLowerCase() === String(user).toLowerCase());
-        if (userIndex !== -1) {
-            project.sharedWith.splice(userIndex, 1);
+        try {
+            if (!this.persistProject(project.id)) throw new Error('Could not persist the unlinked project.');
+        } catch (error) {
+            Object.assign(project, original);
+            throw error;
+        }
+        // Access revocation is durable before detaching Scratch links. A stale
+        // link cannot grant access if this cleanup fails.
+        for (const link of removedLinks) {
+            try {
+                this.deleteScratchProjectEntry(link.scratchId, project.id);
+            } catch (error) {
+                console.error('Could not remove detached Scratch project link:', error);
+            }
+        }
+        for (const member of Object.values(project.session.connectedClients)) {
+            if (String(member.username).toLowerCase() === normalizedUser) this.leave(member.socket, project.id);
         }
 
         if (project.owner === '') {
@@ -639,23 +608,52 @@ export default class SessionManager {
     }
 
     deleteProjectFile(id) {
-        this.offloadProject(id);
-        const projectPath = projectStoragePath + path.sep + sanitize(id);
-        if (fs.existsSync(projectPath)) {
-            try { fs.rmSync(projectPath); } catch (e) { console.error('error when deleting project file after unsharing with everyone', e); }
-        }
-        deleteRecoveryCopies(projectStoragePath, id);
+        // Legacy name retained for callers. Keep the inactive project and all
+        // recovery copies; owner/sharedWith already govern access after unlink.
+        return this.offloadProject(id);
     }
 
     persistProject(id) {
         const project = this.getProject(id);
-        return !!project && saveMapToFolder({ [String(id)]: project }, projectStoragePath);
+        if (!project || !saveMapToFolder({ [String(id)]: project }, projectStoragePath)) return false;
+        clearTimeout(this.pendingCheckpoints.get(project.id));
+        this.pendingCheckpoints.delete(project.id);
+        return true;
     }
 
-    getScratchToLSProject(scratchId) {
-        const lsId = this.getScratchProjectEntry(scratchId)?.lsId;
-        if (!lsId) { return null; }
-        return this.getProject(lsId);
+    saveProjectSnapshot(project, json, version) {
+        const previous = { projectJson: project.projectJson, jsonVersion: project.jsonVersion };
+        const previousChanges = project.project.changes;
+        if (!project.scratchSavedJSON(json, version)) return { ok: false, rejected: true };
+        try {
+            if (snapshotDropsCode(previous.projectJson, json)) {
+                // Keep a separate archive when a replacement removes blocks.
+                // Rotating recovery copies can eventually drop that baseline.
+                this.archiveProject({
+                    ...project.toJSON(),
+                    ...previous,
+                    project: { ...project.project, changes: previousChanges },
+                }, { reason: 'snapshot-replaced-code' });
+            }
+            if (this.persistProject(project.id)) return { ok: true };
+        } catch (error) {
+            console.error('Could not preserve the previous project snapshot:', error);
+        }
+        Object.assign(project, previous);
+        project.project.changes = previousChanges;
+        return { ok: false };
+    }
+
+    hasScratchProjectLink(project, scratchId, owner) {
+        if (!project?.owner || !project.isSharedWithCaseless(owner)) return false;
+        return project.linkedWith.some(link => String(link.scratchId) === String(scratchId)
+            && String(link.owner).toLowerCase() === String(owner).toLowerCase());
+    }
+
+    getScratchToLSProject(scratchId, entry = this.getScratchProjectEntry(scratchId)) {
+        if (!entry?.lsId) return null;
+        const project = this.getProject(entry.lsId);
+        return this.hasScratchProjectLink(project, scratchId, entry.owner) ? project : null;
     }
 
     getScratchProjectEntry(scratchId) {
@@ -684,7 +682,7 @@ export default class SessionManager {
         try {
             if (!scratchId) { return false; }
             const existing = this.getScratchProjectEntry(scratchId);
-            if (scratchLinkConflicts(existing, lsId)) return false;
+            if (scratchLinkConflicts(existing, lsId) || (existing && String(existing.owner).toLowerCase() !== String(owner).toLowerCase())) return false;
             const scratchIdFilename = sanitize(scratchId + '');
             if (!scratchIdFilename) return false;
             const entry = { owner, lsId };

@@ -19,7 +19,7 @@ export function createInvite(now = Date.now()) {
 }
 
 export function isInviteValid(invite, token, now = Date.now()) {
-    if (!invite || typeof token !== 'string' || token.length < 32 || token.length > 128 || invite.expiresAt <= now) return false;
+    if (!invite || typeof token !== 'string' || token.length < 32 || token.length > 128 || !Number.isFinite(invite.expiresAt) || invite.expiresAt <= now) return false;
     if (!/^[a-f0-9]{64}$/.test(invite.tokenHash || '')) return false;
 
     const actual = Buffer.from(hashToken(token), 'hex');

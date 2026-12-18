@@ -11,7 +11,6 @@ import sanitize from 'sanitize-filename';
 import SessionManager from './utils/sessionManager.js';
 import UserManager from './utils/userManager.js';
 import * as fileStorageUtils from './utils/fileStorage.js';
-import { installCleaningJob } from './utils/removeOldProjects.js';
 import { countRecentShared, installRecentDataJobs, recordPopup, saveRecent } from './utils/recentUsers.js';
 import { setPaths, authenticate, fullAuthenticate } from './utils/scratch-auth.js';
 import { reconcileProjectReferences, userOwnsProject } from './utils/projectAccess.js';
@@ -59,6 +58,7 @@ function requireProjectAccess(res, username, token, projectId) {
 }
 
 app.use((req, res, next) => {
+    if (isFinalSaving) return res.status(503).send({ err: 'CoBlocks is restarting. Try again shortly.' });
     const now = Date.now();
     const key = req.ip;
     let bucket = apiRequests.get(key);
@@ -107,10 +107,11 @@ async function finalSave(sessionManager) {
         fs.writeFileSync(lastIdTemp, sessionManager.lastId.toString());
         fs.renameSync(lastIdTemp, fileStorageUtils.lastIdPath);
 
-        await sessionManager.finalSaveAllProjects();
-        fileStorageUtils.saveMapToFolder(userManager.users, fileStorageUtils.usersPath);
-
         await saveRecent();
+        if (!sessionManager.finalSaveAllProjects()) throw new Error('Could not save all project data.');
+        if (!fileStorageUtils.saveMapToFolder(userManager.users, fileStorageUtils.usersPath)) {
+            throw new Error('Could not save all user records.');
+        }
 
         console.log('Final save complete. Exiting process safely.');
         process.exit(0);
@@ -121,8 +122,7 @@ async function finalSave(sessionManager) {
     }
 }
 
-setTimeout(() => installCleaningJob(sessionManager, userManager), 10000);
-new SocketServer(ioHttp, sessionManager, userManager);
+new SocketServer(ioHttp, sessionManager, userManager, () => isFinalSaving);
 
 api.post('/newProject/:scratchId/:owner', (req, res) => {
     if (!authenticate(req.params.owner, req.headers.authorization)) return res.status(401).send({ noauth: true });
@@ -136,22 +136,28 @@ api.post('/newProject/:scratchId/:owner', (req, res) => {
         console.log(`Creating new project: ${req.params.scratchId} by ${req.params.owner}`);
         project = sessionManager.newProject(req.params.owner, req.params.scratchId, req.body, req.query.title);
         if (!project) return res.status(500).send({ err: 'Could not create the CoBlocks project.' });
-        userManager.newProject(req.params.owner, project.id);
-        sessionManager.persistProject(project.id);
-        userManager.persistUser(req.params.owner);
     } else if (!sessionManager.canUserAccessProject(req.params.owner, project.id)) {
         return res.status(409).send({ err: 'This Scratch project is already linked to another CoBlocks project.' });
+    }
+    if (userOwnsProject(project, req.params.owner)) {
+        // A retry can repair the owner index if only the project and Scratch
+        // link were written successfully.
+        userManager.newProject(req.params.owner, project.id);
+        if (!userManager.persistUser(req.params.owner)) {
+            return res.status(500).send({ err: 'The project is saved, but CoBlocks could not update your project list. Try again.' });
+        }
     }
     res.send({ id: project.id });
 });
 
 api.get('/lsId/:scratchId/:uname', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     if (!authenticate(req.params.uname, req.headers.authorization)) return res.status(401).send({ noauth: true });
     const entry = sessionManager.getScratchProjectEntry(req.params.scratchId);
     const lsId = entry?.lsId;
     if (!lsId) return res.send(null);
 
-    const project = sessionManager.getProject(lsId);
+    const project = sessionManager.getScratchToLSProject(req.params.scratchId, entry);
     if (!project) {
         return res.send(null);
     }
@@ -163,7 +169,7 @@ api.get('/lsId/:scratchId/:uname', (req, res) => {
 api.get('/scratchIdInfo/:scratchId', (req, res) => {
     if (!validProjectId(req.params.scratchId)) return res.status(400).send({ err: 'Invalid Scratch project ID.' });
     const entry = sessionManager.getScratchProjectEntry(req.params.scratchId);
-    if (!entry) return res.status(404).send({ err: 'No CoBlocks project is linked to this Scratch project.' });
+    if (!sessionManager.getScratchToLSProject(req.params.scratchId, entry)) return res.status(404).send({ err: 'No CoBlocks project is linked to this Scratch project.' });
     if (!requireProjectAccess(res, req.headers.uname, req.headers.authorization, entry.lsId)) return;
     res.send(entry);
 });
@@ -190,12 +196,14 @@ api.post('/projectSavedJSON/:lsId/:version', (req, res) => {
         console.log(`Could not find project: ${req.params.lsId}`);
         return res.send({ err: 'Couldn\'t find the specified project!' });
     }
-    project.scratchSavedJSON(req.body, version);
-    if (!sessionManager.persistProject(req.params.lsId)) return res.status(500).send({ err: 'Could not safely save the project.' });
+    const save = sessionManager.saveProjectSnapshot(project, req.body, version);
+    if (save.rejected) return res.status(409).send({ err: 'The project snapshot was rejected. The previous copy was retained.' });
+    if (!save.ok) return res.status(500).send({ err: 'Could not safely save the project.' });
     res.send({ success: 'Successfully saved the project!' });
 });
 
 api.get('/projectJSON/:lsId', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     if (!authenticate(req.query.username, req.headers.authorization)) return res.status(401).send({ noauth: true });
     const project = sessionManager.getProject(req.params.lsId);
     if (!project) return res.sendStatus(404);
@@ -207,13 +215,17 @@ api.get('/projectJSON/:lsId', (req, res) => {
 api.use('/html', express.static('static'));
 
 api.get('/changesSince/:id/:version', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     if (!requireProjectAccess(res, req.headers.uname, req.headers.authorization, req.params.id)) return;
 
     const project = sessionManager.getProject(req.params.id);
     if (!project) return res.send([]);
 
     const oldestChange = project.project.getIndexZeroVersion();
-    const clientVersion = parseFloat(req.params.version);
+    const clientVersion = Number(req.params.version);
+    if (!Number.isSafeInteger(clientVersion) || clientVersion < -1 || clientVersion > project.project.version) {
+        return res.status(409).send({ err: 'This editor has an invalid or unconfirmed project version.' });
+    }
     const jsonVersion = project.jsonVersion;
     const forceReload = clientVersion < oldestChange - 1 && jsonVersion >= oldestChange - 1;
 
@@ -224,9 +236,13 @@ api.get('/changesSince/:id/:version', (req, res) => {
             clientVersion,
             oldestChange,
         });
+        return res.status(409).send({ err: 'The project history is incomplete. Save your local copy before reconnecting.' });
     }
 
-    let changes = project.project.getChangesSinceVersion(clientVersion);
+    let changes = project.project.getChangesSinceVersion(clientVersion).map((change, index, recovered) => ({
+        ...change,
+        version: project.project.version - recovered.length + index + 1,
+    }));
     if (forceReload) {
         changes = ListToObj(changes);
         changes.forceReload = true;
@@ -347,9 +363,8 @@ api.get('/dau/:days', (req, res) => {
 api.put('/linkScratch/:scratchId/:lsId/:owner', (req, res) => {
     if (!validProjectId(req.params.scratchId) || !validProjectId(req.params.lsId)) return res.status(400).send({ err: 'Invalid project ID.' });
     if (!requireProjectAccess(res, req.params.owner, req.headers.authorization, req.params.lsId)) return;
-    const result = sessionManager.linkProject(req.params.lsId, req.params.scratchId, req.params.owner, 0);
+    const result = sessionManager.linkProject(req.params.lsId, req.params.scratchId, req.params.owner);
     if (!result?.ok) return res.status(result?.conflict ? 409 : 400).send({ err: result?.error || 'Could not link project.' });
-    sessionManager.persistProject(req.params.lsId);
     res.send({ success: 'Successfully linked!' });
 });
 
@@ -372,6 +387,7 @@ api.get('/privateMe/:username', (req, res) => {
 });
 
 api.get('/userRedirect/:scratchId/:username', (req, res) => {
+    res.set('Cache-Control', 'no-store');
     if (!authenticate(req.params.username, req.headers.authorization)) {
         return res.status(401).send({ noauth: true, goto: 'none' });
     }
@@ -477,14 +493,13 @@ api.put('/leaveScratchId/:scratchId/:username', (req, res) => {
     if (!requireProjectAccess(res, req.params.username, req.headers.authorization, project.id)) return;
 
     const previousOwner = project.owner;
-    userManager.unShare(req.params.username, project.id);
     sessionManager.unshareProject(project.id, req.params.username);
+    userManager.unShare(req.params.username, project.id);
     if (previousOwner?.toLowerCase() === req.params.username.toLowerCase() && project.owner) {
         userManager.unShare(project.owner, project.id);
         userManager.newProject(project.owner, project.id);
         userManager.persistUser(project.owner);
     }
-    if (project.owner) sessionManager.persistProject(project.id);
     userManager.persistUser(req.params.username);
     res.send({ success: 'User successfully removed!' });
 });
@@ -496,14 +511,13 @@ api.put('/leaveLSId/:lsId/:username', (req, res) => {
     if (!sessionManager.canUserAccessProject(req.params.username, req.params.lsId)) return res.status(403).send({ noaccess: true });
 
     const previousOwner = project.owner;
-    userManager.unShare(req.params.username, req.params.lsId);
     sessionManager.unshareProject(req.params.lsId, req.params.username);
+    userManager.unShare(req.params.username, req.params.lsId);
     if (previousOwner?.toLowerCase() === req.params.username.toLowerCase() && project.owner) {
         userManager.unShare(project.owner, project.id);
         userManager.newProject(project.owner, project.id);
         userManager.persistUser(project.owner);
     }
-    if (project.owner) sessionManager.persistProject(project.id);
     userManager.persistUser(req.params.username);
     res.send({ success: 'User successfully removed!' });
 });
@@ -530,12 +544,11 @@ api.put('/share/:id/:to/:from', (req, res) => {
 
     if (!userManager.userExists(req.params.to)) return res.sendStatus(404);
 
-    const profileId = typeof req.query.pk === 'string' ? req.query.pk.slice(0, 64) : undefined;
-    sessionManager.shareProject(req.params.id, req.params.to);
-    userManager.getUser(req.params.to).pk = profileId;
+    if (!sessionManager.shareProject(req.params.id, req.params.to)) {
+        return res.status(500).send({ err: 'Could not save project access.' });
+    }
     userManager.share(req.params.to, req.params.id, req.params.from);
-    sessionManager.persistProject(req.params.id);
-    userManager.persistUser(req.params.to);
+    if (!userManager.persistUser(req.params.to)) return res.status(500).send({ err: 'Could not update the collaborator project list. Try again.' });
     res.send({ success: 'Project successfully shared.' });
 });
 
@@ -553,7 +566,6 @@ api.put('/unshare/:id/:to/', (req, res) => {
 
     sessionManager.unshareProject(req.params.id, req.params.to);
     userManager.unShare(req.params.to, req.params.id);
-    sessionManager.persistProject(req.params.id);
     userManager.persistUser(req.params.to);
     res.send({ success: 'Project successfully unshared.' });
 });
@@ -602,14 +614,14 @@ api.post('/invite/:id/accept', (req, res) => {
 
     const project = sessionManager.getProject(req.params.id);
     if (!project) return res.status(404).send({ err: 'Project not found.' });
-    if (!isInviteValid(project.collaborationInvite, req.body?.token)) {
+    if (!project.owner || !isInviteValid(project.collaborationInvite, req.body?.token)) {
         return res.status(403).send({ err: 'This invite is invalid or has expired.' });
     }
 
     if (!userOwnsProject(project, username)) {
-        sessionManager.shareProject(project.id, username);
+        if (!sessionManager.shareProject(project.id, username)) return res.status(500).send({ err: 'Could not save project access.' });
         userManager.share(username, project.id, project.owner, true);
-        if (!sessionManager.persistProject(project.id) || !userManager.persistUser(username)) {
+        if (!userManager.persistUser(username)) {
             return res.status(500).send({ err: 'Could not save project access.' });
         }
     }
@@ -640,6 +652,7 @@ async function exitHandler(options, exitCode) {
 
 process.on('exit', exitHandler.bind(null, { cleanup: true }));
 process.on('SIGINT', exitHandler.bind(null, { exit: true }));
+process.on('SIGTERM', exitHandler.bind(null, { exit: true }));
 process.on('SIGUSR1', exitHandler.bind(null, { exit: true }));
 process.on('SIGUSR2', exitHandler.bind(null, { exit: true }));
 process.on('uncaughtException', (err) => {

@@ -6,7 +6,7 @@ import { Blob } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 
 const editor = readFileSync(new URL('../../extension/scripts/editor.js', import.meta.url), 'utf8');
-const costumes = editor.slice(editor.indexOf('    function sendCostumeUpdate'), editor.indexOf('    newTargetEvents ='));
+const costumes = editor.slice(editor.indexOf('    function sendCostumeUpdate'), editor.indexOf('    const newTargetEvents ='));
 const sounds = editor.slice(editor.indexOf('    const oldUpdateSoundBuffer'), editor.indexOf('    vm.addSound ='));
 
 function setup() {

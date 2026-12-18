@@ -38,7 +38,7 @@ function isValidProjectJson(json) {
         if (!json.trim()) return false;
         try { parsed = JSON.parse(json); } catch { return false; }
     }
-    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.targets) && parsed.targets.every(target => target && typeof target === 'object' && typeof target.isStage === 'boolean');
+    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Array.isArray(parsed.targets) && parsed.targets.filter(target => target?.isStage === true).length === 1 && parsed.targets.every(target => target && typeof target === 'object' && typeof target.isStage === 'boolean');
 }
 
 async function recoveryPut(storeName, value) {
@@ -46,30 +46,39 @@ async function recoveryPut(storeName, value) {
     if (!identity || identity === '*') return false;
     const db = await openRecoveryDb();
     return new Promise((resolve, reject) => {
+        if (identity !== recoveryIdentity()) {
+            db.close();
+            resolve(false);
+            return;
+        }
         const transaction = db.transaction(storeName, 'readwrite');
-        transaction.objectStore(storeName).put(value);
+        const store = transaction.objectStore(storeName);
+        if (storeName === 'projects') {
+            const request = store.get(value.key);
+            request.onsuccess = () => {
+                const previous = request.result;
+                const history = Array.isArray(previous?.history) ? previous.history : [];
+                // Frequent unchanged saves must not rotate distinct recovery copies out.
+                const sameSnapshot = previous && (
+                    previous.json === value.json || JSON.stringify(previous.json) === JSON.stringify(value.json)
+                );
+                const retained = previous && !sameSnapshot
+                    ? [{ json: previous.json, version: previous.version, savedAt: previous.savedAt }, ...history].slice(0, 8)
+                    : history;
+                store.put({ ...value, history: retained });
+            };
+        } else {
+            store.put(value);
+        }
         transaction.oncomplete = () => { db.close(); resolve(true); };
-        transaction.onerror = () => { db.close(); reject(transaction.error); };
-    });
-}
-
-async function recoveryGet(storeName, key) {
-    const identity = recoveryIdentity();
-    if (!identity || identity === '*') return null;
-    const db = await openRecoveryDb();
-    return new Promise((resolve, reject) => {
-        const transaction = db.transaction(storeName, 'readonly');
-        const request = transaction.objectStore(storeName).get(key);
-        request.onsuccess = () => resolve(request.result || null);
-        request.onerror = () => reject(request.error);
-        transaction.oncomplete = () => db.close();
+        transaction.onabort = () => { db.close(); reject(transaction.error || new Error('Recovery transaction was cancelled.')); };
     });
 }
 
 async function saveLocalProjectSnapshot(lsId, scratchId, json, version) {
     if (!lsId || !isValidProjectJson(json)) return false;
     const identity = recoveryIdentity();
-    await recoveryPut('projects', {
+    const saved = await recoveryPut('projects', {
         key: recoveryKey(lsId),
         identity,
         lsId: String(lsId),
@@ -78,6 +87,7 @@ async function saveLocalProjectSnapshot(lsId, scratchId, json, version) {
         version: Number.isFinite(Number(version)) ? Number(version) : 0,
         savedAt: Date.now(),
     });
+    if (!saved || identity !== recoveryIdentity()) return false;
     if (scratchId) {
         await recoveryPut('links', {
             key: recoveryKey(scratchId),
@@ -90,13 +100,6 @@ async function saveLocalProjectSnapshot(lsId, scratchId, json, version) {
     return true;
 }
 
-async function getLocalProjectSnapshot(lsId) {
-    return recoveryGet('projects', recoveryKey(lsId));
-}
-
-async function getLocalProjectLink(scratchId) {
-    return recoveryGet('links', recoveryKey(scratchId));
-}
 
 function addApiPrefix(serverUrl) {
     const url = new URL(serverUrl);
@@ -224,9 +227,10 @@ async function backgroundScript() {
     const ports = [];
 
     COBLOCKS.onAuthenticated = async () => {
-        ports.forEach(port => { try { port.postMessage({ meta: 'resync' }); } catch (error) { console.error(error); } });
         const ids = Object.keys(projectPorts);
-        if (socket.connected && ids.length) socket.send({ type: 'joinSessions', username: uname, pk: upk, ids, token: currentCoBlocksToken });
+        if (!socket.connected || !ids.length) return;
+        socket.send({ type: 'joinSessions', username: uname, pk: upk, ids, token: currentCoBlocksToken });
+        ids.forEach(id => playChange(id, { meta: 'resync' }));
     };
 
     COBLOCKS.onLoggedOut = ({ pendingLogin = false } = {}) => {
@@ -257,7 +261,7 @@ async function backgroundScript() {
         if (projectsPageTester.test(url)) {
             const id = new URL(url).pathname.split('/')[2];
             // Ignore URLs that are not Scratch project pages.
-            if (isNaN(parseFloat(id))) {
+            if (!/^\d+$/.test(id)) {
                 return null;
             } else {
                 return id;
@@ -352,21 +356,21 @@ async function backgroundScript() {
 
         // Ignore URLs that are not Scratch project pages.
         if (!id) { return false; }
-        const info = await (await authenticatedFetch(apiUrl + `/userRedirect/${id}/${uname}`, { headers: { authorization: currentCoBlocksToken } })).json();
-        // dont redirect if scratch id is not associated with ls project
-        if (info.goto === 'none') { return false; }
-        // dont redirect if already on project
-        if (String(info.goto) === String(id)) return false;
+        const response = await authenticatedFetch(`${apiUrl}/userRedirect/${id}/${uname}`, {
+            headers: { authorization: currentCoBlocksToken },
+        });
+        if (!response.ok) return false;
+        const info = await response.json().catch(() => null);
+        if (!info || info.goto === 'none' || String(info.goto) === id) return false;
+        if (info.goto === 'new' ? !/^\d+$/.test(String(info.lsId)) : !/^\d+$/.test(String(info.goto))) return false;
 
         if (info.goto === 'new') {
-            //register callbacks and redirect
-            newProjects[tab.id] = info.lsId; //TODO: send this with api
-            return newProjectPage;
+            return { url: newProjectPage, lsId: info.lsId };
         } else {
             if (tab.url.endsWith('editor') || tab.url.endsWith('editor/')) {
-                return `https://scratch.mit.edu/projects/${info.goto}/editor`;
+                return { url: `https://scratch.mit.edu/projects/${info.goto}/editor` };
             } else {
-                return `https://scratch.mit.edu/projects/${info.goto}`;
+                return { url: `https://scratch.mit.edu/projects/${info.goto}` };
             }
         }
     }
@@ -397,7 +401,8 @@ async function backgroundScript() {
     const socketProtocol = URLApiUrl.protocol === 'https:' ? 'wss:' : 'ws:';
     const socketDomain = `${socketProtocol}//${URLApiUrl.host}`;
     const URLApiPath = [''].concat(URLApiUrl.pathname.split('/').filter(Boolean)).join('/');
-    const socket = io.connect(socketDomain, {
+    const socket = io(socketDomain, {
+        autoConnect: false,
         path: `${URLApiPath}/socket.io/`,
         transports: ['websocket'],
         secure: socketProtocol === 'wss:',
@@ -407,10 +412,11 @@ async function backgroundScript() {
     COBLOCKS.socket = socket;
     // const socket = io.connect(apiUrl,{jsonp:false,transports:['websocket']})
     // socket.on("connect_error", () => { socket.io.opts.transports = ["websocket"];});
-    socket.on('connect', async () => {
-        ports.forEach(port => port.postMessage({ meta: 'resync' }));
+    socket.on('connect', () => {
         const lsIds = Object.keys(projectPorts);
-        if (lsIds.length !== 0) { socket.send({ type: 'joinSessions', username: await makeSureUsernameExists(), pk: upk, ids: lsIds, token: currentCoBlocksToken }); }
+        if (!lsIds.length || uname === '*' || !currentCoBlocksToken) return;
+        socket.send({ type: 'joinSessions', username: uname, pk: upk, ids: lsIds, token: currentCoBlocksToken });
+        lsIds.forEach(id => playChange(id, { meta: 'resync' }));
     });
     socket.on('message', (data) => {
         if (data?.noauth === true) {
@@ -418,7 +424,11 @@ async function backgroundScript() {
             clearRejectedCredentials(data.reason).catch(error => console.error('Could not clear rejected CoBlocks credentials:', error));
             return;
         }
-        if (data.type === 'projectChange') {
+        if (data?.noaccess === true) {
+            playChange(String(data.id), { meta: 'noAccess' });
+            return;
+        }
+        if (data?.type === 'projectChange' && data.msg) {
             data.msg.version = data.version;
             playChange(data.lsId, data.msg);
         }
@@ -487,7 +497,7 @@ async function backgroundScript() {
             }));
         } catch (error) {
             console.warn('Could not inspect the Scratch session cookie:', error);
-            return false;
+            return null;
         }
     }
 
@@ -501,7 +511,7 @@ async function backgroundScript() {
                 // A service worker can be denied Scratch cookies even while the
                 // user is signed in. Keep the known identity in that ambiguous
                 // state; only clear credentials when the cookie is truly gone.
-                if (await hasScratchSessionCookie()) {
+                if (await hasScratchSessionCookie() !== false) {
                     signedin = uname !== '*';
                     return uname;
                 }
@@ -581,18 +591,34 @@ async function backgroundScript() {
     chrome.tabs.onUpdated.addListener(async function (tabId, changeInfo, tab) {
         if (changeInfo.url?.startsWith('https://scratch.mit.edu/')) { refreshUsername().catch(console.error); }
         if (changeInfo.url) {
-            await makeSureUsernameExists();
-
-
-            const newUrl = await prepRedirect(tab);
-            if (newUrl) {
-                chrome.tabs.update(tab.id, { url: newUrl });
-            } else {
-                handleNewProject(tab);
+            try {
+                await makeSureUsernameExists();
+                const redirect = await prepRedirect(tab);
+                // A response for an earlier navigation cannot redirect a new page.
+                const currentTab = await chrome.tabs.get(tabId);
+                if (currentTab.url !== tab.url) return;
+                if (redirect) {
+                    if (redirect.lsId) newProjects[tabId] = redirect.lsId;
+                    try { await chrome.tabs.update(tabId, { url: redirect.url }); } catch (error) {
+                        if (newProjects[tabId] === redirect.lsId) delete newProjects[tabId];
+                        throw error;
+                    }
+                } else {
+                    await handleNewProject(tab);
+                }
+            } catch (error) {
+                console.warn('Could not resolve the CoBlocks project navigation:', error);
             }
         }
     },
     );
+
+    chrome.tabs.onRemoved.addListener(tabId => {
+        delete newProjects[tabId];
+        delete tabCallbacks[tabId];
+        delete pendingTabInitializations[tabId];
+        inviteAcceptances.delete(tabId);
+    });
 
     let userExistsStore = {};
     async function testUserExists(username) {
@@ -627,31 +653,49 @@ async function backgroundScript() {
         // console.assert(port.name === "knockknock");
         port.onMessage.addListener(async function (msg) {
 
+            if (!msg || typeof msg.meta !== 'string') return;
             if (msg.meta === 'blockly.event' || msg.meta === 'sprite.proxy' || msg.meta === 'vm.blockListen' || msg.meta === 'vm.shareBlocks' || msg.meta === 'vm.replaceBlocks' || msg.meta === 'vm.updateBitmap' || msg.meta === 'vm.updateSvg' || msg.meta === 'version++') {
                 const lsIdd = portProjects[portId];
 
+                if (!lsIdd) return;
                 msg.user = uname;
-                playChange(lsIdd, msg, port);
 
-                // send to websocket
-                socket.send({ type: 'projectChange', msg, lsId: lsIdd, token: currentCoBlocksToken, username: uname }, (res) => {
-                    if (!!res) {
-                        port.postMessage({ meta: 'yourVersion', version: res });
+                const notifySource = message => {
+                    if (portProjects[portId] !== lsIdd) return;
+                    try { port.postMessage(message); } catch (error) {
+                        console.warn('Could not notify a closed CoBlocks tab:', error);
                     }
+                };
+                if (!socket.connected) {
+                    notifySource({ meta: 'syncUnavailable' });
+                    return;
+                }
+                // Other tabs receive only the server-accepted edit and its version.
+                socket.timeout(15000).send({ type: 'projectChange', msg, lsId: lsIdd, token: currentCoBlocksToken, username: uname }, (error, version) => {
+                    if (error || !Number.isSafeInteger(version) || version < 0) {
+                        notifySource({ meta: 'syncUnavailable' });
+                        return;
+                    }
+                    playChange(lsIdd, { ...msg, version }, port);
+                    notifySource({ meta: 'yourVersion', version });
                 });
             } else if (msg.meta === 'myId') {
-                lsId = msg.id;
-                // record websocket id
-                if (!(msg.id in projectPorts)) {
-                    projectPorts[msg.id] = [];
+                const id = String(msg.id ?? '');
+                if (!/^\d+$/.test(id) || lsId === id) return;
+                if (lsId) {
+                    projectPorts[lsId] = projectPorts[lsId].filter(projectPort => projectPort !== port);
+                    if (!projectPorts[lsId].length) {
+                        if (socket.connected) socket.send({ type: 'leaveSession', id: lsId });
+                        delete projectPorts[lsId];
+                    }
                 }
-                if (!(portId in portProjects)) {
-                    projectPorts[msg.id].push(port);
-                    portProjects[portId] = msg.id;
-                }
+                lsId = id;
+                (projectPorts[id] ||= []).push(port);
+                portProjects[portId] = id;
             } else if (msg.meta === 'joinSession') {
-                await makeSureUsernameExists();
-                socket.send({ type: 'joinSession', id: portProjects[portId], username: await makeSureUsernameExists(), pk: upk, token: currentCoBlocksToken });
+                // The socket connect listener joins all bound tabs after reconnect.
+                if (!socket.connected || !lsId || !currentCoBlocksToken || uname === '*') return;
+                socket.send({ type: 'joinSession', id: lsId, username: uname, pk: upk, token: currentCoBlocksToken });
             } else if (msg.meta === 'setTitle') {
                 playChange(lsId, msg, port);
                 // send to websocket
@@ -736,54 +780,63 @@ async function backgroundScript() {
 
     // Proxy project update messages
     function handleScratchMessage(request, sender, sendResponse) {
-        if (!isTrustedScratchSender(sender)) return false;
+        if (!isTrustedScratchSender(sender) || !request) return false;
         if (request.meta === 'getAPI-URL') return false;
         (async () => {
             if (request.meta === 'getLsId') {
-                if (!request.scratchId || request.scratchId === '.') { sendResponse(''); return; }
+                if (!/^\d+$/.test(String(request.scratchId))) { sendResponse(''); return; }
                 try {
-                    const response = await authenticatedFetch(`${apiUrl}/lsId/${request.scratchId}/${uname}`, { headers: { authorization: currentCoBlocksToken } });
-                    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                    const response = await authenticatedFetch(`${apiUrl}/lsId/${request.scratchId}/${uname}`, { cache: 'no-store', headers: { authorization: currentCoBlocksToken } });
+                    if (!response.ok) { sendResponse(''); return; }
                     const serverId = (await response.text()).replaceAll('"', '');
-                    if (serverId && serverId !== 'null') {
+                    if (/^\d+$/.test(serverId)) {
                         await recoveryPut('links', { key: recoveryKey(request.scratchId), identity: recoveryIdentity(), scratchId: String(request.scratchId), lsId: String(serverId), savedAt: Date.now() })
                             .catch(error => console.error('Could not cache the CoBlocks project link:', error));
                         sendResponse(serverId);
                         return;
                     }
+                    sendResponse('');
+                    return;
                 } catch (error) { console.warn('Could not load CoBlocks project link from the server:', error); }
-                sendResponse((await getLocalProjectLink(request.scratchId).catch(() => null))?.lsId || '');
+                // A cached link is not proof of current access or project existence.
+                sendResponse('');
                 // } else if(request.meta ==='getInpoint') {
                 //   sendResponse(await (await fetch(`${apiUrl}/projectInpoint/${request.lsId}`)).json())
             } else if (request.meta === 'getJson') {
                 try {
-                    const response = await authenticatedFetch(`${apiUrl}/projectJSON/${request.lsId}?username=${uname}`, { headers: { authorization: currentCoBlocksToken } });
+                    const response = await authenticatedFetch(`${apiUrl}/projectJSON/${request.lsId}?username=${uname}`, { cache: 'no-store', headers: { authorization: currentCoBlocksToken } });
                     const data = await response.json().catch(() => null);
                     if (data?.noauth) { sendResponse({ err: 'Your CoBlocks login expired.' }); return; }
                     if (!response.ok || !data || !isValidProjectJson(data.json)) throw new Error(`Invalid server project response (${response.status})`);
-                    await saveLocalProjectSnapshot(request.lsId, request.scratchId, data.json, data.version)
-                        .catch(error => console.error('Could not cache the server project snapshot:', error));
+                    // Do not overwrite the browser's last working backup with an untried server copy.
                     sendResponse(data);
                 } catch (error) {
-                    console.warn('Using local CoBlocks project recovery snapshot:', error);
-                    const local = await getLocalProjectSnapshot(request.lsId).catch(() => null);
-                    sendResponse(local && isValidProjectJson(local.json)
-                        ? { json: local.json, version: local.version, recoveredLocally: true, savedAt: local.savedAt }
-                        : { err: 'The project is unavailable and no valid local recovery snapshot exists.' });
+                    console.warn('CoBlocks project unavailable; preserving the open Scratch project:', error);
+                    sendResponse({ err: 'The CoBlocks project could not be loaded. The open Scratch project has been left unchanged. Local recovery copies have been retained.' });
                 }
             } else if (request.meta === 'getChanges') {
-                sendResponse(await (await authenticatedFetch(`${apiUrl}/changesSince/${request.lsId}/${request.version}`, { headers: { authorization: currentCoBlocksToken, uname } })).json());
+                const response = await authenticatedFetch(`${apiUrl}/changesSince/${request.lsId}/${request.version}`, {
+                    cache: 'no-store', headers: { authorization: currentCoBlocksToken, uname },
+                });
+                const data = await response.json().catch(() => null);
+                sendResponse(response.ok && data ? data : { err: data?.err || 'CoBlocks could not load the collaboration history.' });
+            } else if (request.meta === 'getChatHistory') {
+                const id = String(request.lsId ?? '');
+                if (!/^\d+$/.test(id)) { sendResponse({ ok: false, error: 'Invalid project ID.' }); return; }
+                const username = await refreshUsername();
+                const token = currentCoBlocksToken;
+                if (!token) { sendResponse({ ok: false, error: 'Sign in to CoBlocks to load chat.' }); return; }
+                const response = await authenticatedFetch(`${apiUrl}/chat/${id}`, {
+                    cache: 'no-store', headers: { uname: username, authorization: token },
+                });
+                const messages = await response.json().catch(() => null);
+                const ok = response.ok && Array.isArray(messages) && username === uname && token === currentCoBlocksToken;
+                sendResponse(ok ? { ok: true, messages, username } : { ok: false, error: 'CoBlocks could not load chat history.' });
             } else if (request.meta === 'getUsername') {
                 sendResponse(uname);
             } else if (request.meta === 'getUsernamePlus') {
                 await refreshUsername();
-                sendResponse({
-                    uname,
-                    signedin,
-                    currentCoBlocksToken,
-                    currentLsToken: currentCoBlocksToken,
-                    apiUrl,
-                });
+                sendResponse({ uname, signedin, authorized: !!currentCoBlocksToken, apiUrl });
             } else if (request.meta === 'callback') {
                 tabCallbacks[sender.tab.id] = sendResponse;
                 if (pendingTabInitializations[sender.tab.id]) {
@@ -793,10 +846,33 @@ async function backgroundScript() {
                 }
             } else if (request.meta === 'projectSaved') {
                 // {meta:'projectSaved',lsId,scratchId,version:lsVersion}
-                authenticatedFetch(`${apiUrl}/projectSaved/${request.scratchId}/${request.version}`, { method: 'POST', headers: { authorization: currentCoBlocksToken } });
+                const response = await authenticatedFetch(`${apiUrl}/projectSaved/${request.scratchId}/${request.version}`, { method: 'POST', headers: { authorization: currentCoBlocksToken } });
+                sendResponse({ ok: response.ok });
             } else if (request.meta === 'projectSavedJSON') {
-                await saveLocalProjectSnapshot(request.lsId, request.scratchId, request.json, request.version).catch(error => console.error('Could not save local project recovery snapshot:', error));
-                authenticatedFetch(`${apiUrl}/projectSavedJSON/${request.lsId}/${request.version}`, { method: 'POST', body: request.json, headers: { 'Content-Type': 'application/json', authorization: currentCoBlocksToken, uname } }).catch(error => console.error('Could not save project to the CoBlocks server:', error));
+                const username = uname;
+                const token = currentCoBlocksToken;
+                if (!await saveLocalProjectSnapshot(request.lsId, request.scratchId, request.json, request.version)) {
+                    sendResponse({ ok: false, error: 'Could not back up this project before sending it to CoBlocks.' });
+                    return;
+                }
+                if (uname !== username || currentCoBlocksToken !== token) {
+                    sendResponse({ ok: false, error: 'The CoBlocks account changed while saving.' });
+                    return;
+                }
+                const response = await authenticatedFetch(`${apiUrl}/projectSavedJSON/${request.lsId}/${request.version}`, {
+                    method: 'POST',
+                    body: request.json,
+                    headers: { 'Content-Type': 'application/json', authorization: token, uname: username },
+                });
+                const data = await response.json().catch(() => null);
+                sendResponse({ ok: response.ok && !!data?.success, error: data?.err || (!response.ok ? 'CoBlocks could not save the project.' : null) });
+            } else if (request.meta === 'cacheBeforeProjectLoad') {
+                if (!isValidProjectJson(request.json) || !request.scratchId) { sendResponse({ ok: false }); return; }
+                sendResponse({ ok: await recoveryPut('projects', {
+                    key: recoveryKey(`before-load:${request.scratchId}`), identity: recoveryIdentity(),
+                    lsId: String(request.lsId), scratchId: String(request.scratchId),
+                    json: request.json, version: request.version, savedAt: Date.now(),
+                }) });
             } else if (request.meta === 'cacheProjectLocally') {
                 sendResponse({ ok: await saveLocalProjectSnapshot(request.lsId, request.scratchId, request.json, request.version).catch(error => { console.error('Could not update local project recovery snapshot:', error); return false; }) });
             } else if (request.meta === 'myStuff') {
@@ -892,16 +968,17 @@ async function backgroundScript() {
                 }
             } else if (request.meta === 'getTitle') {
                 sendResponse((await (await authenticatedFetch(`${apiUrl}/projectTitle/${request.lsId}`, { headers: { authorization: currentCoBlocksToken, uname } })).json()).title);
-            } else if (request.meta === 'leaveScratchId') {
-                authenticatedFetch(`${apiUrl}/leaveScratchId/${request.scratchId}/${await refreshUsername()}`, {
+            } else if (request.meta === 'leaveScratchId' || request.meta === 'leaveLSId') {
+                const id = String(request.meta === 'leaveScratchId' ? request.scratchId : request.lsId);
+                if (!/^\d+$/.test(id)) { sendResponse({ ok: false, error: 'Invalid project ID.' }); return; }
+                const username = await refreshUsername();
+                const response = await authenticatedFetch(`${apiUrl}/${request.meta}/${id}/${username}`, {
                     method: 'PUT',
                     headers: { authorization: currentCoBlocksToken },
                 });
-            } else if (request.meta === 'leaveLSId') {
-                authenticatedFetch(`${apiUrl}/leaveLSId/${request.lsId}/${await refreshUsername()}`, {
-                    method: 'PUT',
-                    headers: { authorization: currentCoBlocksToken },
-                });
+                const data = await response.json().catch(() => null);
+                const ok = response.ok && !!data?.success;
+                sendResponse({ ok, status: response.status, error: ok ? null : data?.err || 'Could not unlink the project.' });
             } else if (request.meta === 'getActive') {
                 sendResponse(await (await authenticatedFetch(`${apiUrl}/active/${request.id}`, { headers: { authorization: currentCoBlocksToken, uname } })).json());
             } else if (request.meta === 'getUrl') {

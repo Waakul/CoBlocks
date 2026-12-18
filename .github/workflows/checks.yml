@@ -1,0 +1,27 @@
+name: CoBlocks checks
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+      - run: npm ci
+        working-directory: backend
+      - run: npm run lint
+        working-directory: backend
+      - run: npm test
+        working-directory: backend
+      - name: Build extension variants
+        run: |
+          node scripts/build-extension.mjs
+          node scripts/build-chromium.mjs
+          node scripts/build-firefox.mjs

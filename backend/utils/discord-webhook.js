@@ -8,8 +8,9 @@ export async function postText(text) {
     try {
         const response = await fetch(chatWebhookUrl, {
             method: 'POST',
+            signal: AbortSignal.timeout(5000),
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: String(text) }),
+            body: JSON.stringify({ content: String(text).slice(0, 2000), allowed_mentions: { parse: [] } }),
         });
         if (!response.ok) {
             console.warn(`Discord webhook returned HTTP ${response.status}.`);

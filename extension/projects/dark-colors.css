@@ -1,19 +1,9 @@
-*{
-    --BG: linear-gradient(145deg, #20242d 0%, #343a47 100%);
-    --Text: #FFF;
-    --Supplementary: rgba(255, 255, 255, 0.10);
-    --Sub: rgba(255, 255, 255, 0.16);
-    --Sub-Semi: rgba(255, 255, 255, 0.075);
-    --button-large-stroke: rgba(255, 255, 255, 0.22);
-    --button-large: linear-gradient(120deg, #ffd45c 0%, #ffe89a 100%);
-    --switch-enabled: linear-gradient(116deg, #ffd45c 0%, #8da2ca 100%);
-}
-
-#credits .credit, #links a {
-    background-color: var(--Supplementary);
-    border-color: var(--Supplementary);
-}
-
-.group .eyebrow {
-    color: #ffd45c;
+:root {
+    color-scheme: dark;
+    --BG: #20232a;
+    --Text: #f3f4f7;
+    --muted: #b8c1cf;
+    --surface: #2a2e37;
+    --border: #464e5d;
+    --hover: #363c48;
 }

@@ -27,8 +27,8 @@ function createUser(username) {
 }
 
 export default class UserManager {
-    users = {};
-    offloadTimers = {};
+    users = Object.create(null);
+    offloadTimers = Object.create(null);
 
     verify(username, token) {
         return Boolean(token) && this.findUser(username)?.token === token;
@@ -84,6 +84,7 @@ export default class UserManager {
     scheduleOffload(username) {
         clearTimeout(this.offloadTimers[username]);
         this.offloadTimers[username] = setTimeout(() => this.offloadUser(username), OFFLOAD_DELAY_MS);
+        this.offloadTimers[username].unref();
     }
 
     reloadUser(username) {
@@ -125,7 +126,10 @@ export default class UserManager {
 
         clearTimeout(this.offloadTimers[normalized]);
         delete this.offloadTimers[normalized];
-        if (!saveMapToFolder({ [normalized]: user }, usersPath)) return false;
+        if (!saveMapToFolder({ [normalized]: user }, usersPath)) {
+            this.scheduleOffload(normalized);
+            return false;
+        }
         delete this.users[normalized];
         return true;
     }

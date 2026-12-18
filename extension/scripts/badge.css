@@ -18,3 +18,8 @@
 .blbadge:hover {
     rotate: 360deg;
 }
+
+@media (prefers-reduced-motion: reduce) {
+    .blbadge { transition: none; }
+    .blbadge:hover { rotate: none; }
+}

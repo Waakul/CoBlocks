@@ -34,6 +34,7 @@ function updateDialogState() {
 
     document.body.classList.toggle('dialog-open', isOpen);
     friendsList.inert = isOpen;
+    friendsList.hidden = activeDialog === authDialog;
     for (const dialog of dialogs) {
         dialog.inert = isOpen && dialog !== activeDialog;
     }
@@ -87,12 +88,7 @@ function toggleSettings() {
     }
 }
 settingsToggle?.addEventListener('click', toggleSettings);
-settingsToggle?.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        toggleSettings();
-    }
-});
+
 
 projectsButton.addEventListener('click', () => {
     chrome.tabs.create({ url: '/projects/index.html' });
@@ -111,8 +107,8 @@ document.querySelectorAll('button.credit').forEach(credit => {
 chrome.runtime.sendMessage({ meta: 'getUsernamePlus', forceRefresh: true }, async info => {
     if (!info) return;
 
-    let username = info.uname;
-    let token = info.currentCoBlocksToken;
+    const username = info.uname;
+    const token = info.currentCoBlocksToken;
     const apiUrl = info.apiUrl;
     const authAccount = document.querySelector('#auth-account');
     const authUsername = document.querySelector('#auth-username');
@@ -174,19 +170,6 @@ chrome.runtime.sendMessage({ meta: 'getUsernamePlus', forceRefresh: true }, asyn
         if (customServerToggle.checked) requestServerPermission(true, serverUrlField.value.trim());
     });
 
-    function updateSignedInState(account) {
-        if (account.signedin) {
-            document.querySelector('#loggedout').style.display = 'none';
-            contents.style.display = 'flex';
-            token = account.currentCoBlocksToken;
-            username = account.uname;
-        } else {
-            document.querySelector('#loggedout').style.display = 'flex';
-            contents.style.display = 'none';
-        }
-    }
-    updateSignedInState(info);
-
     const addedFriends = new Set();
 
     function addFriendGUI(name) {
@@ -197,13 +180,16 @@ chrome.runtime.sendMessage({ meta: 'getUsernamePlus', forceRefresh: true }, asyn
         const item = document.createElement('li');
         item.dataset.username = name;
 
-        const profile = document.createElement('span');
+        const profile = document.createElement('button');
+        profile.type = 'button';
         profile.className = 'button';
         profile.textContent = `@${name}`;
 
-        const removeButton = document.createElement('span');
-        removeButton.className = 'material-symbols-outlined x button';
-        removeButton.textContent = 'remove';
+        const removeButton = document.createElement('button');
+        removeButton.type = 'button';
+        removeButton.className = 'x button';
+        removeButton.setAttribute('aria-label', `Remove @${name}`);
+        removeButton.textContent = '−';
 
         item.append(profile, removeButton);
         item.onclick = event => {
@@ -214,37 +200,59 @@ chrome.runtime.sendMessage({ meta: 'getUsernamePlus', forceRefresh: true }, asyn
             }
             chrome.tabs.create({ url: `https://scratch.mit.edu/users/${name}` });
         };
-        item.onmouseenter = () => projectsButton.style.opacity = 0.5;
-        item.onmouseleave = () => projectsButton.style.opacity = 1;
         friends.appendChild(item);
     }
+
+    const pendingFriends = new Set();
 
     async function addFriend(name) {
         const trimmedName = name.trim();
         const normalizedName = trimmedName.toLowerCase();
-        if (!trimmedName || trimmedName.includes(' ') || normalizedName === username.toLowerCase() || addedFriends.has(normalizedName)) return;
-
-        addFriendInput.value = '';
-        const response = await fetch(`${apiUrl}/friends/${username}/${trimmedName}`, {
-            method: 'POST',
-            headers: { authorization: token },
-        });
-        if (response.ok) {
+        if (!token || !/^[a-zA-Z0-9_-]{3,20}$/.test(trimmedName) || normalizedName === username.toLowerCase()
+            || addedFriends.has(normalizedName) || pendingFriends.has(normalizedName)) return;
+        pendingFriends.add(normalizedName);
+        try {
+            const response = await fetch(`${apiUrl}/friends/${username}/${trimmedName}`, {
+                method: 'POST',
+                headers: { authorization: token },
+                signal: window.AbortSignal.timeout(10000),
+            });
+            if (!response.ok) {
+                const data = await response.json().catch(() => null);
+                throw new Error(data?.err || 'Could not add that friend.');
+            }
+            if (addFriendInput.value.trim() === trimmedName) addFriendInput.value = '';
             addFriendGUI(trimmedName);
-        } else {
-            alert('That Scratch user has not joined CoBlocks yet!');
+        } catch (error) {
+            alert(error.message || 'Could not add that friend.');
+        } finally {
+            pendingFriends.delete(normalizedName);
         }
     }
 
-    function removeFriend(name) {
-        addedFriends.delete(name.toLowerCase());
-        for (const child of friends.children) {
-            if (child.dataset.username === name) {
-                child.remove();
-                break;
+    async function removeFriend(name) {
+        const normalizedName = name.toLowerCase();
+        if (!token || pendingFriends.has(normalizedName)) return;
+        pendingFriends.add(normalizedName);
+        try {
+            const response = await fetch(`${apiUrl}/friends/${username}/${name}`, {
+                method: 'DELETE',
+                headers: { authorization: token },
+                signal: window.AbortSignal.timeout(10000),
+            });
+            if (!response.ok) throw new Error('Could not remove this friend. Try again.');
+            addedFriends.delete(normalizedName);
+            for (const child of friends.children) {
+                if (child.dataset.username === name) {
+                    child.remove();
+                    break;
+                }
             }
+        } catch (error) {
+            alert(error.message || 'Could not remove this friend.');
+        } finally {
+            pendingFriends.delete(normalizedName);
         }
-        fetch(`${apiUrl}/friends/${username}/${name}`, { method: 'DELETE', headers: { authorization: token } });
     }
 
     addFriendInput.addEventListener('keydown', event => {
@@ -268,8 +276,7 @@ chrome.runtime.sendMessage({ meta: 'getUsernamePlus', forceRefresh: true }, asyn
             }
         } catch (error) {
             showDialog(errorDialog);
-            const message = error.stack || error.message || String(error);
-            document.querySelector('#error-content').textContent = message.split(chrome.runtime.getURL('')).join('');
+            document.querySelector('#error-content').textContent = error.message || 'Try again shortly.';
         }
     }
 
@@ -285,12 +292,26 @@ chrome.runtime.sendMessage({ meta: 'getUsernamePlus', forceRefresh: true }, asyn
         }
     }
 
-    document.querySelector('#privme')?.addEventListener('change', event => {
-        fetch(`${apiUrl}/privateMe/${username}/${event.currentTarget.checked}`, {
-            method: 'PUT',
-            headers: { authorization: token },
-        });
+    document.querySelector('#privme')?.addEventListener('change', async event => {
+        const input = event.currentTarget;
+        const checked = input.checked;
+        input.disabled = true;
+        try {
+            if (!token) throw new Error('Sign in to CoBlocks first.');
+            const response = await fetch(`${apiUrl}/privateMe/${username}/${checked}`, {
+                method: 'PUT',
+                headers: { authorization: token },
+                signal: window.AbortSignal.timeout(10000),
+            });
+            if (!response.ok) throw new Error('Could not save the privacy setting.');
+        } catch (error) {
+            input.checked = !checked;
+            alert(error.message || 'Could not save the privacy setting.');
+        } finally {
+            input.disabled = false;
+        }
     });
+
 });
 
 function showNoAuthMessage() {
@@ -316,7 +337,7 @@ document.getElementById('link-github').onclick = () => {
     chrome.tabs.create({ url: 'https://github.com/Waakul/CoBlocks' });
 };
 document.getElementById('link-discord').onclick = () => {
-    chrome.tabs.create({ url: 'https://discord.gg/mhDzvrX4RD' });
+    chrome.tabs.create({ url: 'https://discord.gg/gCT87sZy7M' });
 };
 document.getElementById('link-donate').onclick = () => {
     chrome.tabs.create({ url: 'https://ko-fi.com/waakul' });

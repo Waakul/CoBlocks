@@ -155,7 +155,7 @@ async function clearRejectedCredentials(
 
 async function authenticatedFetch(input, init = {}) {
     const requestToken = init.headers?.authorization || init.headers?.Authorization || init.headers?.get?.('authorization');
-    const response = await fetch(input, { ...init, credentials: 'omit' });
+    const response = await fetch(input, { signal: AbortSignal.timeout(15000), ...init, credentials: 'omit' });
     try {
         const contentType = response.headers.get('content-type') || '';
         const body = contentType.includes('application/json') ? await response.clone().json() : null;

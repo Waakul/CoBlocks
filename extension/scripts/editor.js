@@ -1,7 +1,6 @@
 // get exId
 const editorScriptElement = document.querySelector('.livescratch-ext');
 const exId = editorScriptElement.dataset.exId;
-let apiUrl = '';
 const logoUrl = editorScriptElement.dataset.logoUrl || new URL('../img/CoBlocksIcon.png', editorScriptElement.src).href;
 const pingUrl = new URL('../sounds/ping.mp3', editorScriptElement.src).href;
 const pendingInviteKey = 'coblocksPendingInvite';
@@ -16,16 +15,6 @@ if (initialInvite.projectId && initialInvite.token) {
     initialUrl.searchParams.delete('coblocksInvite');
     history.replaceState(null, '', initialUrl);
 }
-window.coBlocksRuntime.sendMessage(exId, { meta: 'getAPI-URL' }, function(response) {
-    if (window.coBlocksRuntime.lastError) return;
-    if (response?.apiURL) apiUrl = response.apiURL;
-});
-
-window.coBlocksRuntime.sendMessage(exId, { meta: 'getUsernamePlus' }, (userData) => {
-    if (window.coBlocksRuntime.lastError) return;
-    if (userData?.apiUrl) apiUrl = userData.apiUrl;
-});
-
 //////////// TRAP UTILS ///////////
 
 function sleep(millis) {
@@ -35,15 +24,14 @@ let revertJSON = null;
 const queryList = [];
 let bl_projectId = null;
 store = null;
-let playAfterDragStop = [];
-const finishedSavingCB = [];
+const playAfterDragStop = [];
+function flushAfterDrag() {
+    if (typeof BL_UTILS === 'undefined' || BL_UTILS.isDragging() || !playAfterDragStop.length) return;
+    for (const message of playAfterDragStop.splice(0)) enqueueCollaborationMessage(message);
+}
+
 function mutationCallback() {
-    if (typeof BL_UTILS === 'object') {
-        if (!BL_UTILS.isDragging() && playAfterDragStop.length > 0) {
-            playAfterDragStop.forEach(msg => { collaborationListener(msg); });
-            playAfterDragStop = [];
-        }
-    }
+    flushAfterDrag();
     if (bl_projectId && String(store?.getState().preview.projectInfo.id) !== String(bl_projectId)) location.reload();
     bl_projectId = store?.getState().preview.projectInfo.id;
     const toDelete = [];
@@ -89,38 +77,71 @@ function waitFor(lambda) {
 // var port = window.coBlocksRuntime.connect(exId);
 let port;
 let isConnected = false;
+let pendingLocalEdits = 0;
+let waitingForInitialHistory = true;
+const bufferedProjectMessages = [];
+const replayedEditTypes = new Set([
+    'blockly.event', 'sprite.proxy', 'vm.blockListen', 'vm.shareBlocks',
+    'vm.replaceBlocks', 'vm.updateBitmap', 'vm.updateSvg', 'version++',
+]);
 
 function liveMessage(message, res) {
     if (coblocksDisabled) { return; }
     reconnectIfNeeded();
-    const msg = message;
-    if (msg.meta === 'blockly.event' || msg.meta === 'sprite.proxy' || msg.meta === 'vm.blockListen' || msg.meta === 'vm.shareBlocks' || msg.meta === 'vm.replaceBlocks' || msg.meta === 'vm.updateBitmap' || msg.meta === 'vm.updateSvg' || msg.meta === 'version++') {
-        lsVersion++;
+    if (!isConnected) return;
+    const edit = replayedEditTypes.has(message.meta);
+    if (edit) pendingLocalEdits++;
+    try {
+        port.postMessage(message, res);
+    } catch (error) {
+        if (edit) stopCollaborationSafely(error);
+        else console.warn('Could not contact CoBlocks:', error);
     }
-    port.postMessage(message, res);
 }
 
 let collaborationListener;
+let incomingChanges = Promise.resolve();
+function enqueueCollaborationMessage(message) {
+    const next = incomingChanges.then(() => collaborationListener(message));
+    incomingChanges = next.catch(error => console.error('CoBlocks message replay failed:', error));
+    return incomingChanges;
+}
 
-const registerChromePortListeners = () => {
-    if (coblocksDisabled) { return; }
-    port.onMessage.addListener((...args) => { collaborationListener(...args); });
-    port.onDisconnect.addListener(() => {
+const registerChromePortListeners = (connection) => {
+    connection.onMessage.addListener(message => {
+        if (connection !== port || !message) return;
+        if (waitingForInitialHistory && replayedEditTypes.has(message.meta)) {
+            bufferedProjectMessages.push(message);
+            return;
+        }
+        enqueueCollaborationMessage(message);
+    });
+    connection.onDisconnect.addListener(() => {
+        if (connection !== port) return;
         isConnected = false;
+        if (!coblocksDisabled && pendingLocalEdits) {
+            stopCollaborationSafely(new Error('The connection closed before local edits were acknowledged.'));
+        }
     });
 };
+
+function finishInitialHistory() {
+    waitingForInitialHistory = false;
+    for (const message of bufferedProjectMessages.splice(0)) enqueueCollaborationMessage(message);
+}
+
 // registerChromePortListeners()
 
 function reconnectIfNeeded() {
-    if (coblocksDisabled) { return; }
+    if (coblocksDisabled || !lsId) { return; }
     if (!isConnected) {
         port = window.coBlocksRuntime.connect(exId);
         isConnected = (!!port);
         if (isConnected) {
-            registerChromePortListeners();
+            registerChromePortListeners(port);
             liveMessage({ meta: 'myId', id: lsId });
             liveMessage({ meta: 'joinSession' }); // TODO: maybe do away with sending join message?
-            if (readyToRecieveChanges) { getAndPlayNewChanges(); }
+            if (readyToRecieveChanges) { enqueueCollaborationMessage({ meta: 'resync' }); }
         }
     }
 }
@@ -139,7 +160,7 @@ let readyToRecieveChanges = false;
 let localRecoveryTimer;
 
 function cacheCurrentProjectLocally() {
-    if (!lsId || !vm || coblocksDisabled) return;
+    if (!lsId || !vm || coblocksDisabled || pauseEventHandling || !readyToRecieveChanges) return;
     try {
         window.coBlocksRuntime.sendMessage(exId, { meta: 'cacheProjectLocally', lsId, scratchId, json: vm.toJSON(), version: lsVersion });
     } catch (error) { console.error('Could not prepare local CoBlocks recovery snapshot:', error); }
@@ -153,7 +174,6 @@ function startLocalRecoverySnapshots() {
     });
 }
 
-let reloadAfterRestart = false;
 async function startCoBlocks(creatingNew) {
     coblocksDisabled = false;
     pauseEventHandling = true;
@@ -191,25 +211,27 @@ async function onTabLoad() {
 
     // trap vm and store
     const reactElem = await getObj('div[class^="stage-header_stage-menu-wrapper_"]');
-    const reactKey = Object.keys(reactElem).find(k => k.startsWith('__reactFiber'));
+    const reactKey = Object.keys(reactElem).find(k => k.startsWith('__reactFiber') || k.startsWith('__reactInternalInstance'));
     const reactInst = reactElem[reactKey];
     let reactLoopInst = reactInst;
     while (reactLoopInst && (!reactLoopInst.memoizedProps || !reactLoopInst.memoizedProps.vm)) {
         reactLoopInst = reactLoopInst.child;
     }
+    if (!reactLoopInst?.memoizedProps?.vm) return;
     vm = reactLoopInst.memoizedProps.vm;
     startLocalRecoverySnapshots();
     reactLoopInst = reactInst;
-    while (reactLoopInst && (!reactLoopInst.dependencies || !reactLoopInst.dependencies.firstContext.memoizedValue.store)) {
+    while (reactLoopInst && !reactLoopInst.dependencies?.firstContext?.memoizedValue?.store && !reactLoopInst.memoizedProps?.store) {
         reactLoopInst = reactLoopInst.child;
     }
-    store = reactLoopInst.dependencies.firstContext.memoizedValue.store;
+    store = reactLoopInst?.dependencies?.firstContext?.memoizedValue?.store || reactLoopInst?.memoizedProps?.store;
+    if (!store) return;
     injectCoBlocksStyles();
     addButtonInjectors();
     lsId = isNaN(parseFloat(location.pathname.split('/')[2])) ? '' : await getCoBlocksProjectId(scratchId); //todo: should this use the result of the getLsId function, or a more specific endpoint to authenticating project joining?
     if (!lsId) {
         window.coBlocksRuntime.sendMessage(exId, { meta: 'callback' }, (request) => {
-            if (request.meta === 'initCoBlocks') {
+            if (request?.meta === 'initCoBlocks') {
                 lsId = request.lsId;
                 startCoBlocks(true);
             }
@@ -249,6 +271,18 @@ async function acceptCollaborationInvite() {
     return true;
 }
 
+function inspectProjectSnapshot(value) {
+    try {
+        const project = typeof value === 'string' ? JSON.parse(value) : value;
+        if (!project || !Array.isArray(project.targets) || project.targets.filter(t => t?.isStage === true).length !== 1) return null;
+        if (!project.targets.every(t => t && typeof t.isStage === 'boolean' && t.blocks && typeof t.blocks === 'object' && !Array.isArray(t.blocks))) return null;
+        return {
+            blocks: project.targets.reduce((count, target) => count + Object.keys(target.blocks).length, 0),
+            codeIds: project.targets.flatMap(target => Object.keys(target.blocks).filter(id => !target.blocks[id]?.shadow)),
+        };
+    } catch { return null; }
+}
+
 async function joinExistingCoBlocks(id) {
     projectReplaceInitiated = true;
     startBLLoadingAnimation();
@@ -259,6 +293,9 @@ async function joinExistingCoBlocks(id) {
         alert('Could not join CoBlocks project ' + id + '.\n\nError: ' + (inpoint?.err || 'The project could not be authenticated.'));
         finishBLLoadingAnimation();
         pauseEventHandling = false;
+        coblocksDisabled = true;
+        readyToRecieveChanges = false;
+        port?.disconnect();
         vm.refreshWorkspace();
         removeCoBlocksButtons();
         return;
@@ -266,35 +303,60 @@ async function joinExistingCoBlocks(id) {
     const projectJson = inpoint.json;
     pauseEventHandling = true;
     const originalProjectJson = vm.toJSON();
+    const incoming = inspectProjectSnapshot(projectJson);
+    const current = inspectProjectSnapshot(originalProjectJson);
+    const incomingCodeIds = new Set(incoming?.codeIds || []);
+    if (!incoming || inpoint.recoveredLocally || (current && (incoming.blocks < current.blocks || current.codeIds.some(id => !incomingCodeIds.has(id))))) {
+        finishBLLoadingAnimation();
+        coblocksDisabled = true;
+        readyToRecieveChanges = false;
+        pauseEventHandling = false;
+        port?.disconnect();
+        removeCoBlocksButtons();
+        alert('CoBlocks left your open Scratch project unchanged. The server copy could not be safely loaded.');
+        return;
+    }
+    let replacementStarted = false;
     try {
+        if (current?.blocks > 0) {
+            const backup = await requestFromBackground({
+                meta: 'cacheBeforeProjectLoad', lsId: id, scratchId, json: originalProjectJson, version: lsVersion,
+            });
+            if (!backup?.ok) throw new Error('The original project could not be backed up. Replacement cancelled.');
+            if (vm.toJSON() !== originalProjectJson) throw new Error('The open project changed while its backup was being saved.');
+        }
+        if (coblocksDisabled) throw new Error('Collaboration is no longer active.');
         revertJSON = originalProjectJson;
+        replacementStarted = true;
         await vm.loadProject(projectJson);
         lsVersion = Number.isFinite(Number(inpoint.version)) ? Number(inpoint.version) : 0;
     } catch (e) {
         finishBLLoadingAnimation();
-        try { await vm.loadProject(originalProjectJson); } catch (restoreError) { console.error('Could not restore the editor after a failed recovery load:', restoreError); }
+        try { if (replacementStarted) await vm.loadProject(originalProjectJson); } catch (restoreError) { console.error('Could not restore the editor after a failed recovery load:', restoreError); }
         alert(`CoBlocks refused a damaged project snapshot and restored the project that was already open.\n\nError: ${e}`);
         pauseEventHandling = false;
         readyToRecieveChanges = false;
+        coblocksDisabled = true;
+        port?.disconnect();
         removeCoBlocksButtons();
         vm.refreshWorkspace();
         return;
     }
 
-    if (inpoint.recoveredLocally) {
+    try {
+        await getAndPlayNewChanges(); // sync changes since the accepted snapshot
+    } catch (error) {
+        // Loading a snapshot is not a successful join until history replay succeeds.
+        try { await vm.loadProject(originalProjectJson); } catch (restoreError) { console.error('Could not restore pre-sync project:', restoreError); }
         finishBLLoadingAnimation();
-        pauseEventHandling = false;
-        readyToRecieveChanges = false;
-        alert('CoBlocks recovered this project from the local browser backup. The server copy is unavailable, so live collaboration is paused. Save the Scratch project now to keep this recovered copy.');
+        stopCollaborationSafely(error);
         removeCoBlocksButtons();
         vm.refreshWorkspace();
         return;
     }
-
-    await getAndPlayNewChanges(); // sync changes since scratch version
     finishBLLoadingAnimation();
-    liveMessage({ meta: 'joinSession' }); // join sessionManager session
     readyToRecieveChanges = true;
+    finishInitialHistory();
     pauseEventHandling = false;
     // hackyRefreshFlyoutVariables()
 
@@ -302,12 +364,23 @@ async function joinExistingCoBlocks(id) {
 
 }
 
+let unlinkInProgress = false;
 function unlinkCoBlocks() {
+    if (unlinkInProgress || !lsId) return;
     if (!confirm('Unlink this Scratch project from CoBlocks? Collaborators will lose access to this copy.')) return;
-    window.coBlocksRuntime.sendMessage(exId, { meta: 'leaveScratchId', scratchId });
-    removeCoBlocksButtons();
-    coblocksDisabled = true;
-    port.disconnect();
+    unlinkInProgress = true;
+    return requestFromBackground({ meta: 'leaveScratchId', scratchId }).then(result => {
+        if (!result?.ok) {
+            setShareStatus(result?.error || 'Could not unlink this Scratch project.', 'error');
+            return;
+        }
+        coblocksDisabled = true;
+        readyToRecieveChanges = false;
+        port?.disconnect();
+        removeCoBlocksButtons();
+    }).catch(error => {
+        setShareStatus(error.message || 'Could not unlink this Scratch project.', 'error');
+    }).finally(() => { unlinkInProgress = false; });
 }
 
 function removeCoBlocksButtons() {
@@ -356,6 +429,16 @@ function setTopbarButtonVisibility() {
     } catch (e) { console.error(e); }
 }
 
+function stopCollaborationSafely(error) {
+    const wasDisabled = coblocksDisabled;
+    coblocksDisabled = true;
+    readyToRecieveChanges = false;
+    pauseEventHandling = false;
+    port?.disconnect();
+    console.error('CoBlocks paused to preserve the open project:', error);
+    if (!wasDisabled) alert('CoBlocks could not safely sync this project. Collaboration is paused and automatic CoBlocks backups are stopped. Download your project from Scratch before refreshing.');
+}
+
 let getAndPlayNewChanges;
 
 async function activateCoBlocks() {
@@ -364,37 +447,40 @@ async function activateCoBlocks() {
     mountSharedBackpack().catch(error => console.error('Could not mount the CoBlocks backpack:', error));
 
     playChanges = async (changes) => {
-        if (changes.forceReload) { forceReload(); }
-
+        if (!changes || changes.err || changes.error || changes.noauth || changes.noaccess || !Number.isSafeInteger(changes.length) || changes.length < 0) throw new Error('Invalid collaboration history response.');
+        if (changes.forceReload) throw new Error('Collaboration history is incomplete. Automatic reload cancelled to preserve local work.');
+        const previousPause = pauseEventHandling;
         pauseEventHandling = true;
-        for (let i = 0; i < changes.length; i++) {
-            await collaborationListener(changes[i]);
+        try {
+            for (let i = 0; i < changes.length; i++) {
+                await collaborationListener(changes[i]);
+                if (coblocksDisabled) throw new Error('Collaboration stopped during replay.');
+            }
+            if (Number.isSafeInteger(changes.currentVersion)) lsVersion = changes.currentVersion;
+        } finally {
+            pauseEventHandling = previousPause;
         }
-        if (changes.currentVersion) { lsVersion = changes.currentVersion; }
-        pauseEventHandling = false;
-
         vm.emitWorkspaceUpdate();
         vm.emitTargetsUpdate();
     };
 
-    // set scope exposed functions
-    getAndPlayNewChanges = async () => {
-
-        fetchTitle(lsId).then(title => setTitle(title)); // set title
-
-        // sync all other project changes
-        changes = await getChanges(lsId, lsVersion);
-        if (typeof BL_UTILS !== 'undefined' && BL_UTILS.isDragging()) {
-            playAfterDragStop.push({ meta: 'resyncCached', changes });
-        } else {
-            await playChanges(changes);
-        }
+    let resyncInFlight;
+    getAndPlayNewChanges = () => {
+        if (resyncInFlight) return resyncInFlight;
+        resyncInFlight = (async () => {
+            fetchTitle(lsId).then(title => setTitle(title)).catch(console.error);
+            const changes = await getChanges(lsId, lsVersion);
+            if (readyToRecieveChanges && typeof BL_UTILS !== 'undefined' && BL_UTILS.isDragging()) {
+                playAfterDragStop.push({ meta: 'resyncCached', changes });
+            } else {
+                await playChanges(changes);
+            }
+        })().catch(error => {
+            stopCollaborationSafely(error);
+            throw error;
+        }).finally(() => { resyncInFlight = null; });
+        return resyncInFlight;
     };
-
-    function forceReload() {
-        window.onbeforeunload = null;
-        location.reload();
-    }
 
     ///.......... CONNECT TO CHROME PORT ..........//
 
@@ -410,6 +496,15 @@ async function activateCoBlocks() {
     /// other things
 
     collaborationListener = async (msg) => {
+        if (msg.meta === 'syncUnavailable') {
+            stopCollaborationSafely(new Error('A local edit was not confirmed by the CoBlocks server.'));
+            return;
+        }
+        if (msg.meta === 'noAccess') {
+            stopCollaborationSafely(new Error('This account no longer has access to the CoBlocks project.'));
+            removeCoBlocksButtons();
+            return;
+        }
         if (msg.meta === 'signedOut') {
             addCoBlocksNotification({ type: 'error', title: 'Signed out of CoBlocks', message: 'Your session ended. Sign in through the extension popup, then refresh this editor.' });
             coblocksDisabled = true;
@@ -425,12 +520,26 @@ async function activateCoBlocks() {
             return;
         }
         if (typeof BL_UTILS !== 'undefined' && BL_UTILS.isDragging()) {
-            // dong add to list if its a move event on the current moving block
-            if (msg.meta === 'vm.blockListen' && msg.type === 'move' && msg.event.blockId === BL_UTILS.getDraggingId()) { return; } else { playAfterDragStop.push(msg); }
+            playAfterDragStop.push(msg);
             return;
         }
 
-        if (!!msg.version) { lsVersion = msg.version - 1; } // TODO: possibly disable this
+        if (Number.isSafeInteger(msg.version) && msg.meta !== 'yourVersion') {
+            if (msg.version <= lsVersion) return;
+            // Live delivery can race the fetch on reconnect. Never advance
+            // the snapshot version past edits we have not applied.
+            if (msg.version > lsVersion + 1 && readyToRecieveChanges) {
+                try {
+                    await getAndPlayNewChanges();
+                } catch { return; }
+                if (msg.version <= lsVersion) return;
+                if (msg.version > lsVersion + 1) {
+                    stopCollaborationSafely(new Error('The collaboration history contains a missing edit.'));
+                    return;
+                }
+            }
+            lsVersion = msg.version - 1;
+        }
         try {
             if (msg.meta === 'resyncCached') {
             // remember to await shit
@@ -462,11 +571,18 @@ async function activateCoBlocks() {
                 lsVersion++;
                 await updateSvg(msg);
             } else if (msg.meta === 'yourVersion') {
-                lsVersion = msg.version;
+                if (Number.isSafeInteger(msg.version)) {
+                    if (pendingLocalEdits) pendingLocalEdits--;
+                    if (msg.version > lsVersion + 1) {
+                        stopCollaborationSafely(new Error('A local edit was acknowledged before missing collaborator edits could be applied.'));
+                        return;
+                    }
+                    lsVersion = Math.max(lsVersion, msg.version);
+                }
             } else if (msg.meta === 'setTitle') {
                 setTitle(msg.title);
             } else if (msg.meta === 'resync') { // TODO: Do this better-- pass in changes from bg script
-                if (readyToRecieveChanges) { getAndPlayNewChanges(); }
+                if (readyToRecieveChanges) { await getAndPlayNewChanges(); }
             } else if (msg.meta === 'version++') {
                 lsVersion++;
             } else if (msg.meta === 'chat') {
@@ -486,7 +602,13 @@ async function activateCoBlocks() {
             } else if (msg.meta === 'backpack.updated') {
                 if (document.querySelector('#lsNativeBackpack')) refreshSharedBackpack();
             }
-        } catch (e) { console.error(e); }
+        } catch (e) {
+            console.error(e);
+            if (['vm.blockListen', 'vm.replaceBlocks', 'vm.shareBlocks', 'sprite.proxy', 'resyncCached'].includes(msg.meta)) {
+                stopCollaborationSafely(e);
+                throw e;
+            }
+        }
     };
 
 
@@ -510,7 +632,7 @@ async function activateCoBlocks() {
     // Trap ScratchBlocks - rewrote for react 18 by waakul
 
     listenForObj('[class^="gui_blocks-wrapper"]', (reactElem) => {
-        const reactKey = Object.keys(reactElem).find(k => k.startsWith('__reactFiber'));
+        const reactKey = Object.keys(reactElem).find(k => k.startsWith('__reactFiber') || k.startsWith('__reactInternalInstance'));
         const reactInst = reactElem[reactKey];
         let reactLoopInst = reactInst;
         while (reactLoopInst && (!reactLoopInst.stateNode || !reactLoopInst.stateNode.ScratchBlocks)) {
@@ -615,15 +737,11 @@ async function activateCoBlocks() {
         const state = store.getState().scratchGui.projectState.loadingState;
         if (lastProjectState !== state) { // If state changed
             lastProjectState = store.getState().scratchGui.projectState.loadingState;
-            if (state.endsWith('UPDATING')) {
+            if (state.endsWith('UPDATING') && lsId && readyToRecieveChanges && !pauseEventHandling && !coblocksDisabled && pendingLocalEdits === 0) {
                 window.coBlocksRuntime.sendMessage(exId, { meta: 'projectSavedJSON', lsId, scratchId, json: vm.toJSON(), version: lsVersion });
             // window.coBlocksRuntime.sendMessage(exId,{meta:'projectSaved',lsId,scratchId,version:lsVersion})
             }
-            try {
-                if (state === 'SHOWING_WITH_ID') {
-                    finishedSavingCB.forEach((func) => { func(); });
-                }
-            } catch (e) { console.error(e); }
+
         }
 
         // HANDLE TITLE CHANGE
@@ -653,12 +771,24 @@ async function activateCoBlocks() {
 
 
     function replaceBlockly(msg) {
-    // replace a target's block data (used for syncing id's on sprite duplicate)
         const target = nameToTarget(msg.target);
-        const blocks = target.blocks;
-        Object.keys(blocks._blocks).forEach(v => { blocks.deleteBlock(v); });
-        Object.values(msg.blocks).forEach(block => { blocks.createBlock(block); });
-        if (targetToName(vm.editingTarget) === targetToName(target)) { vm.emitWorkspaceUpdate(); }
+        const blocks = target?.blocks;
+        if (!blocks || !msg.blocks || typeof msg.blocks !== 'object' || Array.isArray(msg.blocks)) return;
+        const replacement = Object.entries(msg.blocks);
+        if (!replacement.every(([id, block]) => block && block.id === id && typeof block.opcode === 'string')) return;
+        if (!replacement.length && Object.keys(blocks._blocks).length) return;
+        const original = JSON.parse(JSON.stringify(blocks._blocks));
+        const install = data => {
+            Object.keys(blocks._blocks).forEach(id => blocks.deleteBlock(id));
+            Object.values(data).forEach(block => blocks.createBlock(block));
+        };
+        try {
+            install(JSON.parse(JSON.stringify(msg.blocks)));
+        } catch (error) {
+            install(original);
+            throw error;
+        }
+        if (targetToName(vm.editingTarget) === targetToName(target)) vm.emitWorkspaceUpdate();
     }
 
 
@@ -670,25 +800,30 @@ async function activateCoBlocks() {
 
     // mutator takes data object {name, args, extrargs} and returns args list
 
-    let prevTarg = null;
     function editingProxy(action, name, before, after, extrargs, mutator) {
         return proxy(action, name,
             (a) => ({ target: targetToName(vm.editingTarget), ...(extrargs ? extrargs(a) : null) }), mutator,
             (data) => {
                 if (!!before) { before(data); }
-                prevTarg = vm.editingTarget;
-                vm.editingTarget = nameToTarget(data.extrargs.target);
-                vm.runtime._editingTarget = vm.editingTarget;
+                const target = nameToTarget(data.extrargs.target);
+                if (!target) throw new Error('The collaborator target was removed.');
+                vm.editingTarget = target;
+                vm.runtime._editingTarget = target;
             },
             (_a, _b, data) => {
-                if (!prevTarg) { 'PREVTARG IS UNDEFINED'; }
-                if (!!prevTarg && !!vm.runtime.getTargetById(prevTarg.id)) {
-                    vm.editingTarget = prevTarg;
-                    vm.runtime._editingTarget = prevTarg;
+                if (_a && vm.runtime.getTargetById(_a.id)) {
+                    vm.editingTarget = _a;
+                    vm.runtime._editingTarget = _a;
                 }
                 vm.emitTargetsUpdate();
                 if (!!after) { after(_a, _b, data); }
             });
+    }
+
+    function restoreProxyTarget(target) {
+        const restore = target && vm.runtime.getTargetById(target.id) ? target : vm.runtime.getTargetForStage();
+        vm.editingTarget = restore;
+        vm.runtime._editingTarget = restore;
     }
 
     function proxy(action, name, extrargs, mutator, before, then, dontSend, dontDo, senderThen) {
@@ -705,19 +840,20 @@ async function activateCoBlocks() {
 
                 const prevTarget = vm.editingTarget;
                 if (!!before) { before(data); }
-                if (dontDo?.(data)) { return; }
+                if (dontDo?.(data)) { restoreProxyTarget(prevTarget); return; }
                 proxiedArgs = args;
                 let retVal;
-                try { retVal = action.bind(bindTo)(...args); } catch (e) { console.error('error on proxy run', e); }
+                try { retVal = action.bind(bindTo)(...args); } catch (e) { restoreProxyTarget(prevTarget); throw e; }
                 if (then) {
                     if (!!retVal?.then) {
                     // if returns a promise
-                        retVal.then((res) => { then(prevTarget, vm.editingTarget, data, res); });
+                        return retVal.then(async res => { await then(prevTarget, vm.editingTarget, data, res); return res; }).catch(error => { restoreProxyTarget(prevTarget); throw error; });
                     } else {
                     // if is normal resolved function
-                        then(prevTarget, vm.editingTarget, data, retVal);
+                        try { then(prevTarget, vm.editingTarget, data, retVal); } catch (error) { restoreProxyTarget(prevTarget); throw error; }
                     }
                 }
+                if (retVal?.then) return retVal.catch(error => { restoreProxyTarget(prevTarget); throw error; });
                 return retVal;
             } else {
                 if (pauseEventHandling) {
@@ -732,7 +868,7 @@ async function activateCoBlocks() {
                     if (senderThen) {
                         if (!!retVal?.then) {
                             // if returns a promise
-                            retVal.then(senderThen);
+                            retVal.then(senderThen).catch(stopCollaborationSafely);
                         } else {
                             // if is normal resolved function
                             senderThen();
@@ -751,15 +887,15 @@ async function activateCoBlocks() {
             (a) => ({ target: targetToName(vm.editingTarget), ...(extrargs ? extrargs(a) : null) }), mutator,
             (data) => {
                 if (!!before) { before(data); }
-                prevTarg = vm.editingTarget;
-                vm.editingTarget = nameToTarget(data.extrargs.target);
-                vm.runtime._editingTarget = vm.editingTarget;
+                const target = nameToTarget(data.extrargs.target);
+                if (!target) throw new Error('The collaborator target was removed.');
+                vm.editingTarget = target;
+                vm.runtime._editingTarget = target;
             },
             (_a, _b, data) => {
-                if (!prevTarg) { 'PREVTARG IS UNDEFINED'; }
-                if (!!prevTarg && !!vm.runtime.getTargetById(prevTarg.id)) {
-                    vm.editingTarget = prevTarg;
-                    vm.runtime._editingTarget = prevTarg;
+                if (_a && vm.runtime.getTargetById(_a.id)) {
+                    vm.editingTarget = _a;
+                    vm.runtime._editingTarget = _a;
                 }
                 vm.emitTargetsUpdate();
                 if (!!after) { after(_a, _b, data); }
@@ -777,19 +913,20 @@ async function activateCoBlocks() {
 
                 const prevTarget = vm.editingTarget;
                 if (!!before) { before(data); }
-                if (dontDo?.(data)) { return; }
+                if (dontDo?.(data)) { restoreProxyTarget(prevTarget); return; }
                 proxiedArgs = args;
                 let retVal;
-                try { retVal = action.bind(bindTo)(...args); } catch (e) { console.error('error on proxy run', e); }
+                try { retVal = action.bind(bindTo)(...args); } catch (e) { restoreProxyTarget(prevTarget); throw e; }
                 if (then) {
                     if (!!retVal?.then) {
                     // if returns a promise
-                        retVal.then((res) => { then(prevTarget, vm.editingTarget, data, res); });
+                        return retVal.then(async res => { await then(prevTarget, vm.editingTarget, data, res); return res; }).catch(error => { restoreProxyTarget(prevTarget); throw error; });
                     } else {
                     // if is normal resolved function
-                        then(prevTarget, vm.editingTarget, data, retVal);
+                        try { then(prevTarget, vm.editingTarget, data, retVal); } catch (error) { restoreProxyTarget(prevTarget); throw error; }
                     }
                 }
+                if (retVal?.then) return retVal.catch(error => { restoreProxyTarget(prevTarget); throw error; });
                 return retVal;
             } else {
                 if (pauseEventHandling) {
@@ -804,7 +941,7 @@ async function activateCoBlocks() {
                     if (senderThen) {
                         if (!!retVal?.then) {
                             // if returns a promise
-                            retVal.then(senderThen);
+                            retVal.then(senderThen).catch(stopCollaborationSafely);
                         } else {
                             // if is normal resolved function
                             senderThen();
@@ -847,6 +984,8 @@ async function activateCoBlocks() {
     // ScratchBlocks.getMainWorkspace().getBlockDragSurface().getCurrentBlock()?.getAttribute('data-id')
 
     function isBadToRun(event, target) {
+        if (!target?.blocks) return true;
+        if (event.type === 'change' && !target.blocks.getBlock(event.blockId)) return true;
         switch (event.type) {
         // dont run if block already exists
             case 'create': return !!target.blocks.getBlock(event.blockId);
@@ -856,6 +995,16 @@ async function activateCoBlocks() {
             case 'move': {
             // dont run if block doesnt exist
                 if (!target.blocks.getBlock(event.blockId)) return true;
+                if (event.newParentId) {
+                    let parent = target.blocks.getBlock(event.newParentId);
+                    if (!parent) return true;
+                    const visited = new Set([event.blockId]);
+                    while (parent) {
+                        if (visited.has(parent.id)) return true;
+                        visited.add(parent.id);
+                        parent = parent.parent ? target.blocks.getBlock(parent.parent) : null;
+                    }
+                }
                 // dont run if block is already close enough to position (rounded to 1's place)
                 // ...and make sure that the event specifies x and y before checking!
                 if (!!event.newCoordinate?.x && !!event.newCoordinate?.y) {
@@ -877,6 +1026,10 @@ async function activateCoBlocks() {
         switch (event.type) {
         // dont run if block already exists
             case 'create': return !!workspace.getBlockById(event.blockId);
+            case 'change':
+            case 'delete':
+            case 'move':
+                return !workspace.getBlockById(event.blockId) || (event.type === 'move' && !!event.newParentId && !workspace.getBlockById(event.newParentId));
         }
 
     }
@@ -918,7 +1071,8 @@ async function activateCoBlocks() {
     toBeMoved = {};
     // listen to local blockly events
     function blockListener(e) {
-        if (pauseEventHandling) { return; }
+        if (e.type === 'endDrag') flushAfterDrag();
+        if (pauseEventHandling || coblocksDisabled || !vm.editingTarget?.blocks) { return; }
         if (e.type === 'ui') { uiii = e; }
         if (e.type === 'create') { createe = e; }
         if (e.type === 'delete') { deletee = e; }
@@ -965,13 +1119,16 @@ async function activateCoBlocks() {
 
             // send field locator info
             if (e.element === 'field') {
-                if (vm.editingTarget.blocks.getBlock(e.blockId).shadow) {
+                const changedBlock = vm.editingTarget.blocks.getBlock(e.blockId);
+                if (!changedBlock) return; // Another collaborator may have deleted it.
+                if (changedBlock.shadow) {
                     const fieldInputId = e.blockId;
                     const fieldInput = vm.editingTarget.blocks.getBlock(fieldInputId);
                     const parentId = fieldInput.parent;
                     if (!!parentId) {
                         const parentBlock = vm.editingTarget.blocks.getBlock(parentId);
-                        const inputTag = Object.values(new Object(parentBlock.inputs)).find(input => input.shadow === fieldInputId).name;
+                        const inputTag = Object.values(parentBlock?.inputs || {}).find(input => input.shadow === fieldInputId)?.name;
+                        if (!inputTag) return;
 
                         extrargs.parentId = parentId;
                         extrargs.fieldTag = inputTag;
@@ -1048,6 +1205,9 @@ async function activateCoBlocks() {
     }
 
     function onBlockRecieve(d) {
+        const target = nameToTarget(d.target);
+        if (!target?.blocks || !d.event || !d.json) return;
+        d = { ...d, event: { ...d.event }, json: { ...d.json }, extrargs: { ...d.extrargs } };
 
         // for comment parsing cause they did the toJson wrong apparently
         if (d.type === 'comment_change') {
@@ -1056,8 +1216,8 @@ async function activateCoBlocks() {
 
         const oldEditingTarget = vm.editingTarget;
         // set editing target
-        vm.editingTarget = nameToTarget(d.target);
-        vm.runtime._editingTarget = vm.editingTarget;
+        vm.editingTarget = target;
+        vm.runtime._editingTarget = target;
 
         // pause workspace updating
         pauseWorkspaceUpdating();
@@ -1080,7 +1240,8 @@ async function activateCoBlocks() {
             if (d.extrargs.blockVarId && !(d.event.blockId in toBeMoved) && !vm.editingTarget.blocks.getBlock(d.event.blockId)) {
                 if (d.event.oldParentId || d.extrargs.blockVarParent) {
                     const oldParentId = d.extrargs.blockVarParent ? d.extrargs.blockVarParent : d.event.oldParentId;
-                    const realId = vm.editingTarget.blocks.getBlock(oldParentId).inputs[d.extrargs.blockVarInput ? d.extrargs.blockVarInput : d.event.oldInputName].block;
+                    const realId = vm.editingTarget.blocks.getBlock(oldParentId)?.inputs[d.extrargs.blockVarInput ? d.extrargs.blockVarInput : d.event.oldInputName]?.block;
+                    if (!realId) return;
                     vEvent.blockId = realId;
                     bEvent.blockId = realId;
                     if (d.type === 'delete') {
@@ -1122,7 +1283,8 @@ async function activateCoBlocks() {
             //find true field
             const queueUpdate = false;
             if (!!d.extrargs.fieldTag) {
-                const realId = vm.editingTarget.blocks.getBlock(d.extrargs.parentId).inputs[d.extrargs.fieldTag].shadow;
+                const realId = vm.editingTarget.blocks.getBlock(d.extrargs.parentId)?.inputs[d.extrargs.fieldTag]?.shadow;
+                if (!realId) return;
                 // queueUpdate = vm.editingTarget.blocks.getBlock(realId)?.opcode === 'sensing_of_object_menu' // workspace update if updates mid-
                 vEvent.blockId = realId;
                 bEvent.blockId = realId;
@@ -1206,13 +1368,14 @@ async function activateCoBlocks() {
                     vm.editingTarget.blocks.blocklyListen(vEvent);
                 }
             }
-        } catch (e) { console.error('error on block event execution', e); }
-        //reset editing target
-        if (oldEditingTarget && vm.runtime.getTargetById(oldEditingTarget.id)) {
-            vm.editingTarget = oldEditingTarget;
-            vm.runtime._editingTarget = oldEditingTarget;
+        } catch (e) { console.error('error on block event execution', e); throw e; } finally {
+            // Missing/deleted fields can return early; always restore both VM pointers.
+            const restore = oldEditingTarget && vm.runtime.getTargetById(oldEditingTarget.id)
+                ? oldEditingTarget : vm.runtime.getTargetForStage();
+            vm.editingTarget = restore;
+            vm.runtime._editingTarget = restore;
+            continueWorkspaceUpdating();
         }
-        continueWorkspaceUpdating();
     }
 
     const oldTargUp = vm.emitTargetsUpdate.bind(vm);
@@ -1556,7 +1719,7 @@ async function activateCoBlocks() {
     }
     const updateSvg = updateBitmap;
 
-    newTargetEvents = {}; // targetName => [events...] //todo make let statement
+    const newTargetEvents = Object.create(null);
     function addNewTargetEvent(targetName, event) {
         if (!(targetName in newTargetEvents)) {
             newTargetEvents[targetName] = [];
@@ -1570,20 +1733,28 @@ async function activateCoBlocks() {
             return { spritearray: Array.from(new Uint8Array(args[0])) };
         } else return {};
     }, (data) => (data.extrargs.spritearray ? [Uint8Array.from(data.extrargs.spritearray).buffer] : [...data.args]), null, (a, b) => { vm.setEditingTarget(a.id); });
-    vm.duplicateSprite = proxy(vm.duplicateSprite, 'duplicatesprite',
+    const oldDuplicateSprite = vm.duplicateSprite;
+    vm.duplicateSprite = proxy(async targetId => {
+        const originalIds = new Set(vm.runtime.targets.map(target => target.id));
+        await oldDuplicateSprite.call(vm, targetId);
+        const selected = vm.editingTarget;
+        return selected && !originalIds.has(selected.id) ? selected : null;
+    }, 'duplicatesprite',
     // extrargs
-        (args) => ({ name: targetToName(vm.runtime.getTargetById(args[0])) }),
-        (data) => [nameToTarget(data.extrargs.name)?.id],
-        () => { pauseEventHandling = true; },
-        ((a, b, n, result) => {
-            vm.setEditingTarget(a.id);
-            pauseEventHandling = false;
-            newTargetEvents[b.sprite.name]?.forEach(event => collaborationListener(event));
-
-        }), null, null, () => {
-        // send replace blocks message
-            liveMessage({ meta: 'vm.replaceBlocks', target: targetToName(vm.editingTarget), blocks: vm.editingTarget.blocks._blocks });
-        });
+    (args) => ({ name: targetToName(vm.runtime.getTargetById(args[0])) }),
+    (data) => [nameToTarget(data.extrargs.name)?.id],
+    () => { pauseEventHandling = true; },
+    (async (previousTarget, duplicate) => {
+        if (previousTarget && vm.runtime.getTargetById(previousTarget.id)) vm.setEditingTarget(previousTarget.id);
+        const targetName = targetToName(duplicate);
+        const deferred = newTargetEvents[targetName];
+        delete newTargetEvents[targetName];
+        for (const event of deferred || []) replaceBlockly(event);
+        pauseEventHandling = false;
+    }), null, null, duplicate => {
+        if (!duplicate?.blocks) return;
+        liveMessage({ meta: 'vm.replaceBlocks', target: targetToName(duplicate), blocks: duplicate.blocks._blocks });
+    });
     // Object.keys(vm.editingTarget.blocks._blocks).forEach(v=>{vm.editingTarget.blocks.deleteBlock(v)})
     vm.deleteSprite = proxy(vm.deleteSprite, 'deletesprite',
         (args) => ({ name: targetToName(vm.runtime.getTargetById(args[0])) }),
@@ -1877,7 +2048,7 @@ const shareCSS = `
 }
 .ls-collab-panel > * { min-width: 0; max-width: 100%; }
 .ls-collab-header { display: flex; align-items: center; gap: 10px; }
-.ls-collab-brand { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 11px; background: linear-gradient(135deg,#fff5d4,#e8eef9); }
+.ls-collab-brand { width: 40px; height: 40px; display: grid; place-items: center; border-radius: 11px; background: var(--coblocks-surface-alt, #f1f4f9); }
 .ls-collab-brand img { width: 32px; height: 32px; object-fit: contain; }
 .ls-collab-heading { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .ls-collab-heading strong { font-size: 17px; line-height: 20px; }
@@ -1966,7 +2137,7 @@ const shareCSS = `
 .ls-notification-badge[hidden] { display: none; }
 #lsNotificationCenter { position: absolute; top: 44px; right: 8px; z-index: 1100; width: min(340px, calc(100vw - 24px)); max-height: min(430px, calc(100vh - 70px)); overflow: hidden; border: 1px solid var(--coblocks-border, rgba(20,38,77,.14)); border-radius: 15px; color: var(--coblocks-text, #14264d); background: var(--coblocks-surface, #fff); box-shadow: 0 18px 46px rgba(22,43,35,.26); font-family: "Helvetica Neue",Helvetica,Arial,sans-serif; }
 #lsNotificationCenter[hidden], #lsNotificationToast[hidden] { display: none; }
-.ls-notification-header { display: flex; align-items: center; justify-content: space-between; padding: 13px 14px 11px; border-bottom: 1px solid var(--coblocks-border, #e7ebf2); background: linear-gradient(120deg,#fffdf7,#ffe399); }
+.ls-notification-header { display: flex; align-items: center; justify-content: space-between; padding: 13px 14px 11px; border-bottom: 1px solid var(--coblocks-border, #e7ebf2); background: var(--coblocks-surface, #fff); }
 .ls-notification-header > div { display: flex; flex-direction: column; }
 .ls-notification-header strong { color: #14264d; font-size: 15px; }
 .ls-notification-header span { color: #63708a; font-size: 11px; }
@@ -3045,7 +3216,7 @@ function createCoBlocksButton(shareButton) {
     button.style.paddingLeft = '10px';
     button.style.paddingRight = '10px';
     button.style.gap = '6px';
-    button.style.background = 'linear-gradient(120deg, #ffd45c, #ffe89a)';
+    button.style.background = '#ffd45c';
     button.style.boxShadow = 'inset 0 0 0 1px rgba(255,255,255,.45), 0 2px 8px rgba(20,38,77,.12)';
     button.style.color = '#14264d';
     button.style.display = 'flex';
@@ -3195,14 +3366,9 @@ function showBlStartError(err) {
 
 const lsActivateClick = async () => {
 
-    if (coblocksDisabled) { reloadAfterRestart = true; } //todo write code so that it can do this without restarting
-    if (reloadAfterRestart) {
-        finishedSavingCB.push(() => { location.reload(); });
-        //stop spinny
-        document.querySelector('loader.livescratchloader').style.display = 'none';
-        reloadOnlineUsers();
-
-        lsShareClick();
+    if (coblocksDisabled) {
+        alert('Save or download this project in Scratch before reopening the editor to reconnect CoBlocks.');
+        return;
     }
 
     // change onclick
@@ -3219,8 +3385,8 @@ const lsActivateClick = async () => {
     const json = vm.toJSON();
 
     window.coBlocksRuntime.sendMessage(exId, { json, meta: 'create', scratchId, title: store.getState().preview.projectInfo.title }, async (response) => {
-        if (response.noauth || response.err) {
-            showBlStartError(response.noauth ? 'CoBlocks has not verified your account yet.' : response.err);
+        if (!response?.id || response.noauth || response.err) {
+            showBlStartError(response?.noauth ? 'CoBlocks has not verified your account yet.' : response?.err || 'Could not start CoBlocks.');
             coblocksButton.onclick = lsActivateClick;
             return;
         }
@@ -3235,9 +3401,10 @@ const lsActivateClick = async () => {
         pauseEventHandling = false;
         liveMessage({ meta: 'myId', id: lsId });
         activateCoBlocks();
-        // Join the CoBlocks session after the editor is ready.
-        liveMessage({ meta: 'joinSession' });
+        // A newly created project snapshot precedes its first edit (version 0).
+        lsVersion = -1;
         readyToRecieveChanges = true;
+        finishInitialHistory();
         await refreshShareModal();
 
         // add livescratch ref in instructions credits
@@ -3431,11 +3598,43 @@ function addRevertButton() {
 
 
 
-function revertProject() {
+async function revertProject() {
+    if (!lsId || pauseEventHandling || !inspectProjectSnapshot(revertJSON)) return;
     const conf = window.confirm('CoBlocks Revert:\nThis will delete recent CoBlocks edits and reset the project to the version saved in My Stuff before you opened it.\n\nUse this if CoBlocks damaged the project. You will still need to click Save Now to finalize the revert.\n\nClick OK to revert or Cancel to keep the current version.');
     if (!conf) { return; }
 
-    vm.loadProject(revertJSON);
+    pauseEventHandling = true;
+    const originalProjectJson = vm.toJSON();
+    try {
+        const backup = await requestFromBackground({
+            meta: 'cacheBeforeProjectLoad', lsId, scratchId, json: originalProjectJson, version: lsVersion,
+        });
+        if (!backup?.ok) {
+            alert('CoBlocks could not back up your current project. Revert was cancelled.');
+            return;
+        }
+        if (vm.toJSON() !== originalProjectJson) {
+            alert('Your project changed while its backup was being saved. Revert was cancelled.');
+            return;
+        }
+        coblocksDisabled = true;
+        readyToRecieveChanges = false;
+        port?.disconnect();
+        try {
+            await vm.loadProject(revertJSON);
+        } catch (error) {
+            await vm.loadProject(originalProjectJson);
+            throw error;
+        } finally {
+            removeCoBlocksButtons();
+        }
+    } catch (error) {
+        console.error('CoBlocks revert failed:', error);
+        alert('CoBlocks could not revert your project. A backup was saved before attempting to replace it.');
+    } finally {
+        pauseEventHandling = false;
+        vm.refreshWorkspace();
+    }
 }
 
 const collaboratorPointers = new Map();
@@ -3849,12 +4048,12 @@ const chatCss = `
     height: 70%;
     padding: 0 12px;
     width: max-content;
-    background: linear-gradient(120deg, #ffd45c 0%, #ffe89a 100%);
+    background: #ffd45c;
     transition: background 0.3s ease, transform 0.3s ease;
     cursor: pointer;
 }
 .ls-chat-toggle:hover {
-    background: linear-gradient(120deg, #ffe89a 0%, #ffd45c 100%); /* Subtle gradient shift */
+    background: #f4c64e;
     transform: scale(1.05); /* Slightly scale the button for a smooth hover effect */
 }
 .ls-chat-toggle-button{
@@ -4016,6 +4215,7 @@ ls-chat-head-button:hover{
     scale: 112%;
 }
 ls-chat-head-filler{
+    min-width: 0;
     display: flex;
     flex-grow:1;
 }
@@ -4027,6 +4227,7 @@ ls-chat-head-text{
     margin-right: 5px;
 }
 ls-chat-head {
+    box-sizing: border-box;
     user-select: none;
     display: flex;
     flex-direction: row;
@@ -4097,10 +4298,10 @@ ls-chat:not(.popout){
 
 /* CoBlocks chat refresh */
 ls-chat { border-radius: 14px; min-width: 270px; border: 1px solid var(--coblocks-border, var(--editorDarkMode-border, #d9e1ef)); box-shadow: 0 10px 30px rgba(20,38,77,.12); }
-ls-chat-head { min-height: 54px; height: 54px; padding: 8px 10px; border-radius: 13px 13px 10px 10px; background: linear-gradient(120deg,#fffdf7,#ffd86b); box-shadow: inset 0 2px 0 rgba(255,255,255,.38); }
-ls-chat-head #logo { width: 34px; height: 34px !important; padding: 3px; margin-right: 8px !important; border-radius: 9px; background: rgba(255,255,255,.92); object-fit: contain; }
-ls-chat-head-text { display: flex; flex-direction: column; color: #14264d; font-size: 16px; line-height: 18px; }
-ls-chat-head-button { width: 30px; height: 30px; padding: 6px; border-radius: 9px; background: rgba(20,38,77,.72) !important; }
+ls-chat-head { min-height: 54px; height: 54px; padding: 8px 10px; border-radius: 13px 13px 10px 10px; background: var(--coblocks-surface-alt, #f1f4f9); border-bottom: 1px solid var(--coblocks-border, #dce0e6); }
+ls-chat-head #logo { box-sizing: border-box; flex: 0 0 34px; width: 34px; height: 34px !important; padding: 3px; margin-right: 8px !important; border-radius: 9px; background: rgba(255,255,255,.92); object-fit: contain; }
+ls-chat-head-text { display: flex; flex-direction: column; color: var(--coblocks-text, #14264d); font-size: 16px; line-height: 18px; }
+ls-chat-head-button { box-sizing: border-box; flex: 0 0 30px; width: 30px; height: 30px; padding: 6px; border-radius: 9px; background: rgba(20,38,77,.72) !important; }
 ls-chat-head-button:hover { scale: 1; background: rgba(20,38,77,.86) !important; }
 ls-chat-msgs { gap: 7px; padding: 14px 12px; font-family: "Helvetica Neue",Helvetica,Arial,sans-serif; font-size: 14px; line-height: 18px; scrollbar-width: thin; }
 ls-msg-space { height: 2px; }
@@ -4109,11 +4310,11 @@ ls-msg-sender.mymsg { flex-direction: row-reverse; }
 ls-msg-sender-img { width: 28px; height: 28px; border-radius: 9px; background-size: cover; background-position: center; }
 ls-msg-sender-name { color: var(--coblocks-text, var(--editorDarkMode-accent-text, #60708c)); font-size: 12px; font-style: normal; font-weight: 700; }
 ls-msg { max-width: 82%; margin: 0; padding: 8px 10px; border: 0; border-radius: 12px 12px 12px 4px; color: var(--coblocks-text, var(--editorDarkMode-accent-text, #1f2b45)); background: var(--coblocks-input, var(--editorDarkMode-input, #f1f4f9)); font-size: 14px; line-height: 18px; box-shadow: none; }
-ls-msg.mymsg { border-radius: 12px 12px 4px 12px; color: var(--coblocks-text, #14264d); background: var(--coblocks-own-message, linear-gradient(120deg,#dce6f7,#b9cae8)); }
+ls-msg.mymsg { border-radius: 12px 12px 4px 12px; color: var(--coblocks-text, #14264d); background: var(--coblocks-own-message, #dce6f7); }
 ls-chat-send { min-height: 46px; margin: 8px 10px 10px; border: 1px solid var(--coblocks-border, var(--editorDarkMode-border, #cbd5e7)); border-radius: 11px; box-shadow: 0 3px 12px rgba(20,38,77,.08); background: var(--coblocks-input, var(--editorDarkMode-input, #fff)); }
 ls-chat-input { min-width: 0; min-height: 44px; padding: 11px 12px; font-size: 14px; line-height: 20px; background: transparent; }
 ls-chat-input:empty::before { content: attr(data-placeholder); color: var(--coblocks-muted, #86938d); pointer-events: none; }
-ls-chat-send-button { width: 44px; min-height: 44px; border: 0; border-radius: 0 10px 10px 0; background: linear-gradient(135deg,#7188b4,#8fa4cb); cursor: pointer; }
+ls-chat-send-button { width: 44px; min-height: 44px; border: 0; border-radius: 0 10px 10px 0; background: #465b80; cursor: pointer; }
 ls-chat-send-button:hover { scale: 1; filter: brightness(1.08); }
 ls-chat.popout { min-width: 300px; min-height: 320px; border-radius: 14px; box-shadow: 0 18px 50px rgba(22,45,36,.28); }
 `;
@@ -4154,7 +4355,8 @@ function addChat() {
 </ls-chat-send>`;
         lsChat.querySelector('img').src = logoUrl;
         // lsChat.style.visibility = 'hidden'
-        const parentContainer = document.body.querySelector('#app').querySelector('.box_box_bP3Aq').querySelector('.gui_flex-wrapper_Zk207');
+        const parentContainer = document.querySelector('[class*="gui_flex-wrapper_"]');
+        if (!parentContainer) return;
         parentContainer.insertBefore(lsChat, parentContainer.childNodes[1]);
 
         const chatbox = document.querySelector('ls-chat');
@@ -4168,15 +4370,19 @@ function addChat() {
         document.querySelector('ls-chat-send-button').onclick = postMessageBubble;
         chatbox.style.display = 'none';
 
-        //// get own username, then populate chat history
-        window.coBlocksRuntime.sendMessage(exId, { meta: 'getUsernamePlus' }, (userData) => {
-            uname = userData.uname;
-            const token = userData.currentCoBlocksToken;
-            fetch(apiUrl + '/chat/' + lsId, { headers: { uname, authorization: token } }).then(async res => {
-                const chatHistory = await res.json();
-                chatHistory.forEach(msg => addMessage(msg));
-            });
-        });
+        const projectId = lsId;
+        requestFromBackground({ meta: 'getChatHistory', lsId: projectId }).then(async result => {
+            if (lsId !== projectId || !chatbox.isConnected) return;
+            if (!result?.ok || !Array.isArray(result.messages)) {
+                console.warn('Could not load CoBlocks chat history:', result?.error);
+                return;
+            }
+            uname = result.username || '';
+            for (const message of result.messages) {
+                if (!chatbox.isConnected || lsId !== projectId) break;
+                await addMessage(message);
+            }
+        }).catch(error => console.error('Could not load CoBlocks chat history:', error));
         backspaceFix();
 
         chatbox.querySelector('#popout').onclick = () => togglePopout(false);

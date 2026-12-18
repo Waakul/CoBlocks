@@ -6,13 +6,19 @@ import { getBanned } from './utils/fileStorage.js';
 
 const BROADCAST_PREFIX = 'toall ';
 const SOCKET_AUTH_TIMEOUT_MS = 30_000;
+const CHANGE_TYPES = new Set([
+    'blockly.event', 'sprite.proxy', 'vm.blockListen', 'vm.shareBlocks',
+    'vm.replaceBlocks', 'vm.updateBitmap', 'vm.updateSvg', 'version++',
+]);
+
 const admins = JSON.parse(process.env.ADMIN || '[]').map(name => String(name).toLowerCase());
 
 export default class SocketServer {
-    constructor(io, sessionManager, userManager) {
+    constructor(io, sessionManager, userManager, isFinalSaving = () => false) {
         this.io = io;
         this.sessionManager = sessionManager;
         this.userManager = userManager;
+        this.isFinalSaving = isFinalSaving;
         this.filter = new Filter();
 
         this.handlers = {
@@ -29,7 +35,7 @@ export default class SocketServer {
         this.io.on('connection', client => this.handleConnection(client));
     }
 
-    joinSession(data, client) {
+    joinSession(data, client, callback) {
         if (!this.requireProjectAccess(data.username, data.token, data.id, client)) return;
         if (!this.sessionManager.join(client, data.id, data.username)) {
             client.send({ noaccess: true, id: data.id });
@@ -39,6 +45,7 @@ export default class SocketServer {
         client.data.coblocksToken = data.token;
         this.markAuthenticated(client);
         this.saveProfileId(data.username, data.pk);
+        if (typeof callback === 'function') callback({ ok: true });
     }
 
     joinSessions(data, client) {
@@ -71,6 +78,7 @@ export default class SocketServer {
         if (!this.requireProjectAccess(data.username, data.token, data.lsId, client)) return;
         if (!this.requireJoinedIdentity(client, data.lsId, data.username)) return;
 
+        if (!CHANGE_TYPES.has(data.msg?.meta)) return;
         this.sessionManager.projectChange(data.lsId, data, client);
         if (typeof callback === 'function') callback(this.sessionManager.getVersion(data.lsId));
     }
@@ -83,9 +91,9 @@ export default class SocketServer {
         const project = this.sessionManager.getProject(data.lsId);
         if (!project) return;
 
-        data.msg.title = data.msg.title.slice(0, 200);
-        project.project.title = data.msg.title;
-        project.session.sendChangeFrom(client, data.msg, true);
+        const title = data.msg.title.slice(0, 200);
+        project.project.title = title;
+        project.session.sendChangeFrom(client, { meta: 'setTitle', title }, true);
     }
 
     setCursor(data, client) {
@@ -138,14 +146,6 @@ export default class SocketServer {
         let text = String(data.msg.msg.text ?? '').slice(0, 2000);
         data.msg.msg.text = text;
 
-        if (admins.includes(sender?.toLowerCase()) && text.startsWith(BROADCAST_PREFIX)) {
-            const broadcast = text.slice(BROADCAST_PREFIX.length);
-            const logMessage = `Broadcast from ${sender}: "${broadcast}"`;
-            console.log(logMessage);
-            postText(logMessage);
-            this.sessionManager.broadcastMessageToAllActiveProjects(broadcast);
-        }
-
         const filterResult = await this.filter.checkContent(text);
         if (filterResult.isBad) {
             const originalText = text;
@@ -159,7 +159,22 @@ export default class SocketServer {
         const bannedUsers = getBanned(false).map(name => name.toLowerCase());
         if (bannedUsers.includes(sender?.toLowerCase())) return;
 
-        project.onChat(data.msg, client);
+        // Filtering is asynchronous. Recheck the session and project after it
+        // finishes because the sender may have disconnected or lost access.
+        if (this.isFinalSaving() || !authenticate(sender, data.token) || !this.socketJoinedAs(client, data.lsId, sender)
+            || !this.sessionManager.canUserAccessProject(sender, data.lsId)
+            || this.sessionManager.getProject(data.lsId) !== project) return;
+
+        if (admins.includes(sender.toLowerCase()) && text.startsWith(BROADCAST_PREFIX)) {
+            const broadcast = text.slice(BROADCAST_PREFIX.length);
+            const logMessage = `Broadcast from ${sender}: "${broadcast}"`;
+            console.log(logMessage);
+            postText(logMessage);
+            this.sessionManager.broadcastMessageToAllActiveProjects(broadcast);
+            return;
+        }
+
+        project.onChat({ meta: 'chat', msg: { sender, text } }, client);
         const logMessage = this.formatChatLog(project, sender, text);
         console.log(logMessage);
         postText(logMessage);
@@ -173,7 +188,7 @@ export default class SocketServer {
     }
 
     saveProfileId(username, profileId) {
-        if (!profileId) return;
+        if (!['string', 'number'].includes(typeof profileId) || !/^\d{1,32}$/.test(String(profileId))) return;
         const user = this.userManager.getUser(username);
         if (user) user.pk = profileId;
     }
@@ -222,14 +237,15 @@ export default class SocketServer {
         }, SOCKET_AUTH_TIMEOUT_MS);
 
         client.on('message', (data, callback) => {
-            const handler = this.handlers[data?.type];
+            if (this.isFinalSaving()) return;
+            const handler = Object.hasOwn(this.handlers, data?.type) && this.handlers[data.type];
             if (!handler) {
                 console.warn(`Discarded unknown socket message: ${data?.type}`);
                 return;
             }
 
             try {
-                if (data.type !== 'pointer') this.recordActivity(data);
+                if (client.data?.authenticated && data.type !== 'pointer') this.recordActivity(data);
             } catch (error) {
                 console.error('Could not record socket activity:', error);
             }

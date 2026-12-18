@@ -1,6 +1,5 @@
 import { ProfanityEngine } from '@coffeeandfun/google-profanity-words';
 import fs from 'fs';
-import path from 'path';
 
 const escapeRegExp = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -8,7 +7,7 @@ export class Filter {
     constructor(language = 'en') {
         this.profanityEngine = new ProfanityEngine({ language });
         try {
-            const filePath = path.resolve(process.cwd(), 'utils', '_leetspeakMap.json');
+            const filePath = new URL('./_leetspeakMap.json', import.meta.url);
             this.leetspeakMap = JSON.parse(fs.readFileSync(filePath, 'utf8'));
             const substitutions = Object.keys(this.leetspeakMap)
                 .sort((left, right) => right.length - left.length)

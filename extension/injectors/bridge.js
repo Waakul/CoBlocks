@@ -57,10 +57,16 @@ window.addEventListener('message', event => {
             pageBridgePorts.delete(message.id);
         });
     } else if (message.type === 'port-message') {
-        pageBridgePorts.get(message.id)?.postMessage(message.data);
+        const port = pageBridgePorts.get(message.id);
+        if (!port) return;
+        try { port.postMessage(message.data); } catch (error) {
+            pageBridgePorts.delete(message.id);
+            postToPage({ type: 'port-disconnect', id: message.id, error: error.message });
+        }
     } else if (message.type === 'port-disconnect') {
-        pageBridgePorts.get(message.id)?.disconnect();
+        const port = pageBridgePorts.get(message.id);
         pageBridgePorts.delete(message.id);
+        port?.disconnect();
     }
 });
 
@@ -85,9 +91,9 @@ function loadPageRuntime() {
     root.appendChild(script);
 }
 
-chrome.runtime.sendMessage({ meta: 'scratchBridgeReady' }, () => {
-    if (chrome.runtime.lastError) {
-        console.error('Could not initialize CoBlocks:', chrome.runtime.lastError.message);
+chrome.runtime.sendMessage({ meta: 'scratchBridgeReady' }, response => {
+    if (chrome.runtime.lastError || !response?.ready) {
+        console.error('Could not initialize CoBlocks:', chrome.runtime.lastError?.message || response?.error || 'Background worker did not start.');
         return;
     }
     loadPageRuntime();

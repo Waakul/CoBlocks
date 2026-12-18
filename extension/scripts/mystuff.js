@@ -48,14 +48,16 @@ function leaveId(id, div) {
     div.remove();
 }
 
-function sendLeave(scratchId, lsId) {
+async function sendLeave(scratchId, lsId) {
+    const message = lsId ? { meta: 'leaveLSId', lsId } : { meta: 'leaveScratchId', scratchId };
+    const response = await new Promise(resolve => window.coBlocksRuntime.sendMessage(exId, message, resolve));
+    if (!response?.ok) {
+        alert(response?.error || 'Could not unlink this CoBlocks project. Please try again.');
+        return false;
+    }
     const index = lsMySTuff.findIndex(item => String(item.scratchId) === String(scratchId));
     if (index !== -1) lsMySTuff.splice(index, 1);
-    if (lsId) {
-        window.coBlocksRuntime.sendMessage(exId, { meta: 'leaveLSId', lsId });
-    } else {
-        window.coBlocksRuntime.sendMessage(exId, { meta: 'leaveScratchId', scratchId });
-    }
+    return true;
 }
 
 function validScratchUsername(username) {
@@ -198,13 +200,13 @@ width:fit-content;
       border: 1px solid rgba(66,167,126,.22);
       border-left: 5px solid #4caf86;
       border-radius: 14px;
-      background: linear-gradient(100deg,rgba(235,250,244,.78),rgba(235,244,255,.55));
+      background: color-mix(in srgb, currentColor 5%, transparent);
       box-shadow: 0 7px 24px rgba(31,74,56,.08);
   }
   .ls-project-row .media-thumb img { border-radius: 10px; }
   .ls-project-row .media-info-item.title a { color: #14264d !important; font-weight: 700; }
   .ls-project-row .media-info-item.date { color: #66756e; }
-  .ls-project-row .media-control-edit { min-height: 34px; padding-inline: 12px; border: 1px solid rgba(224,168,27,.28); border-radius: 9px; color: #14264d; background: linear-gradient(120deg,#ffd45c,#ffe89a); }
+  .ls-project-row .media-control-edit { min-height: 34px; padding-inline: 12px; border: 1px solid rgba(224,168,27,.28); border-radius: 9px; color: #14264d; background: #ffd45c; }
   .ls-project-row .media-trash { display: inline-flex; padding: 7px 10px; border-radius: 8px; color: #a54242 !important; background: #fff0f0; font-weight: 700; }
   .ls-project-row .onlineBubble { width: 24px; height: 24px; margin-left: -4px; margin-right: 0; border-radius: 50%; outline: 2px solid #fff; }
 `;
@@ -259,11 +261,26 @@ async function convertToCoBlocks(listItem, projectObj) {
     const atts = {};
     atts.color = listItem.children[0].children[1].children[0].children[0].style.color;
     listItem.children[0].children[1].children[0].children[0].style.color = 'rgb(88, 193, 152)';
+    atts.buttonColor = listItem.children[0].children[2].children[0].children[0].style.color;
     listItem.children[0].children[2].children[0].children[0].style.color = 'rgb(88, 193, 152)';
 
     atts.buttonText = listItem.children[0].children[2].children[0].children[0].innerText;
     listItem.children[0].children[2].children[0].children[0].innerText = 'Unlink';
-    listItem.children[0].children[2].children[0].children[0].onclick = (e) => { removeCoBlocksProjectState(projectObj.scratchId, listItem); sendLeave(projectObj.scratchId, projectObj.lsId); e.stopPropagation(); };
+    const unlinkButton = listItem.children[0].children[2].children[0].children[0];
+    atts.onClick = unlinkButton.onclick;
+    unlinkButton.onclick = async event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (unlinkButton.dataset.unlinkPending) return;
+        unlinkButton.dataset.unlinkPending = 'true';
+        try {
+            if (await sendLeave(projectObj.scratchId, projectObj.lsId)) {
+                removeCoBlocksProjectState(projectObj.scratchId, listItem);
+            }
+        } finally {
+            delete unlinkButton.dataset.unlinkPending;
+        }
+    };
     atts.title = listItem.children[0].children[1].children[0].children[0].innerText;
     listItem.children[0].children[1].children[0].children[0].innerText = projectObj.title;
 
@@ -282,21 +299,32 @@ function removeCoBlocksProjectState(scratchId, listItem) {
     const atts = oldAttrs[scratchId];
     if (!atts) { return; }
     listItem.children[0].children[1].children[0].children[0].style.color = atts.color;
-    listItem.children[0].children[2].children[0].children[0].style.color = atts.color;
-    listItem.children[0].children[2].children[0].children[0].innerText = atts.buttonText;
-    // listItem.children[0].children[2].children[0].children[0].onclick = ()=>{alert('yi')}
+    const unlinkButton = listItem.children[0].children[2].children[0].children[0];
+    unlinkButton.style.color = atts.buttonColor;
+    unlinkButton.innerText = atts.buttonText;
+    unlinkButton.onclick = atts.onClick;
     listItem.children[0].children[1].children[0].children[0].innerText = atts.title;
     listItem.children[0].children[1].children[1].innerText = atts.modified;
     listItem.classList.remove('ls-project-row');
+    listItem.querySelector('.activeContainer')?.remove();
+    delete oldAttrs[scratchId];
 }
 
 function addProject(projectObj, projectExists) {
     const newBox = document.createElement('li');
     newBox.className = 'ls-project-row';
     newBox.append(getbox(projectObj.title, projectObj.scratchId, projectObj.lastTime, projectObj.lastUser, projectExists, projectObj.online));
-    newBox.querySelector('.media-trash')?.addEventListener('click', () => {
-        leaveId(projectObj.scratchId, newBox);
-        sendLeave(projectObj.scratchId, projectObj.lsId);
+    const unlinkButton = newBox.querySelector('.media-trash');
+    unlinkButton?.addEventListener('click', async event => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (unlinkButton.dataset.unlinkPending) return;
+        unlinkButton.dataset.unlinkPending = 'true';
+        try {
+            if (await sendLeave(projectObj.scratchId, projectObj.lsId)) leaveId(projectObj.scratchId, newBox);
+        } finally {
+            delete unlinkButton.dataset.unlinkPending;
+        }
     });
     document.querySelector('ul.media-list').insertBefore(newBox, document.querySelector('ul.media-list').firstChild);
 }
@@ -318,6 +346,7 @@ async function getUserInfo(username) {
     }
 
     let user = res.user;
+    if (!validScratchUsername(user?.username) || !user.pk) return null;
     user = getWithPic(user);
     usersCache[user.username.toLowerCase()] = user;
     return user;
@@ -336,7 +365,8 @@ const lsProjectDivs = {};
 let projectLoadFailed = false;
 async function onTabLoad() {
     lsMySTuff = await getBlMyStuff();
-    if (lsMySTuff?.noauth) { projectLoadFailed = true; return false; }
+    if (!Array.isArray(lsMySTuff)) { projectLoadFailed = true; return false; }
+    projectLoadFailed = false;
     listenForObj('ul.media-list', (list) => {
         if (!document.querySelector('#tabs > li.first.active')) { return; } // return if "all projects" not selected
         lsMyStuffMap = {};
@@ -366,7 +396,7 @@ async function onTabLoad() {
 
 
 window.coBlocksRuntime.sendMessage(exId, { meta: 'getUsernamePlus' }, async (userData) => {
-    if (!userData.currentCoBlocksToken) {
+    if (!userData?.authorized) {
 
         let newVerified = false;
         addStartVerificationCallback(() => {

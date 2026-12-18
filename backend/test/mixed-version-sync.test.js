@@ -6,8 +6,7 @@ import { readFileSync } from 'node:fs';
 const legacy = readFileSync(new URL('./fixtures/legacy-collaboration-listener.txt', import.meta.url), 'utf8');
 const editor = readFileSync(new URL('../../extension/scripts/editor.js', import.meta.url), 'utf8');
 const start = editor.indexOf('    collaborationListener = async (msg) => {');
-const endMarker = '        } catch (e) { console.error(e); }\n    };';
-const current = editor.slice(start, editor.indexOf(endMarker, start) + endMarker.length);
+const current = editor.slice(start, editor.indexOf('    ///.......... TRAPS', start));
 
 for (const [version, source] of [['previous v1.0.0', legacy], ['updated', current]]) {
     test(`${version} continues blocks, sprite operations, and chat after an unavailable media edit`, async () => {

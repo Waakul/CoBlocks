@@ -1,11 +1,7 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
   <head>
     <meta charset="utf-8">
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Montserrat:ital,wght@0,100..900;1,100..900&display=swap" rel="stylesheet">
-    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <link rel="stylesheet" href="popup.css">
   </head>
@@ -14,44 +10,43 @@
       <img id="logo" src="/img/CoBlocksIcon.png" alt="CoBlocks">
       <div id="brand-name">
         <span id="title">CoBlocks</span>
-        <span id="previous-name">Previously LiveScratch</span>
       </div>
       <span id="version"></span>
-      <span id="switch-theme" class="button"></span>
+      <button id="switch-theme" type="button" aria-label="Switch color theme"></button>
     </header>
 
-    <img id="floating-logo-back" src="/img/CoBlocksIcon.png" alt="">
-    <img id="floating-logo" src="/img/CoBlocksIcon.png" alt="">
-
-    <div id="loggedout" style="display: none;">      
-      <span class="title">Uh Oh! You're Logged Out!</span>
-      <info>Sign in to use CoBlocks!</info>
-    </div>
 
     <div id="contents">
+      <div id="not-verified" class="popup" role="dialog" aria-labelledby="scratch-auth-title" hidden>
+        <span id="scratch-auth-title" class="title">Connect your Scratch account</span>
+        <span>Use your Scratch account to collaborate on projects.</span>
+        <button id="scratch-auth-login" class="button" type="button">Sign in with Scratch Auth</button>
+        <span id="scratch-auth-status" role="status" aria-live="polite"></span>
+      </div>
+
       <div id="friends-list">
         <div class="group">
-          <span class="title">Your Friends List:</span>
-          <info>Allow collaborating with friends</info>
+          <span class="title">Friends</span>
+          <info>Choose who you collaborate with</info>
         </div>
 
         <div class="input">
-          <input id="add" type="text" placeholder="Add Username"/>
-          <span class="material-symbols-outlined button" id="submit">add</span>
+          <input id="add" type="text" placeholder="Scratch username" aria-label="Scratch username"/>
+          <button type="button" id="submit" aria-label="Add friend">+</button>
         </div>
 
         <ul id="friends">
         </ul>
 
-        <button id="projects" class="button">View Projects</button>
+        <button id="projects" class="button">View projects</button>
       </div>
 
       <section id="settings-container">
-      
-      <span id="settings-dropdown" role="button" tabindex="0" aria-expanded="false" aria-controls="settings"><span class="material-symbols-outlined">settings</span>Settings<span class="material-symbols-outlined">arrow_drop_down</span></span>
+
+      <button id="settings-dropdown" type="button" aria-expanded="false" aria-controls="settings">Settings</button>
       <section id="settings">
       <section id="project-chat">
-        <span>Project Chats:</span>
+        <span>Project chat</span>
         <div class="flex-horiz">
           <div class="inline-controls">
             <input type="checkbox" id="notifs"/>
@@ -60,15 +55,15 @@
 
           <div class="inline-controls">
             <input type="checkbox" id="ping-sounds"/>
-            <label for="ping-sounds">Ping Sounds</label>
+            <label for="ping-sounds">Ping sounds</label>
           </div>
         </div>
       </section>
 
       <section>
         <div class="flex-horiz">
-          <span>Custom Server:</span>
-          <info>Warning: Advanced Setting</info>
+          <label for="custom-server">Custom server</label>
+
         </div>
         <div class="flex-horiz">
           <div class="inline-controls">
@@ -89,7 +84,7 @@
             <input type="checkbox" id="badges">
             <span class="slider round"></span>
           </label>
-          <span>Show Badges</span>
+          <span>Show badges</span>
         </div>
 
         <div class="inline-controls">
@@ -114,15 +109,8 @@
     </section>
   </section>
 
-      <div id="not-verified" class="popup" role="dialog" aria-labelledby="scratch-auth-title" hidden>
-        <span id="scratch-auth-title" class="title">Connect your Scratch account</span>
-        <span>Sign in with Scratch Auth to use CoBlocks collaboration.</span>
-        <button id="scratch-auth-login" class="button" type="button">Sign in with Scratch Auth</button>
-        <span id="scratch-auth-status" role="status" aria-live="polite"></span>
-      </div>
-
       <div id="error" class="popup" role="alertdialog" aria-labelledby="request-error-title" tabindex="-1" hidden>
-        <span id="request-error-title" class="title">Request Error :(</span>
+        <span id="request-error-title" class="title">Could not complete the request</span>
         <span id="error-content"></span>
       </div>
     </div>
@@ -130,21 +118,21 @@
     <footer>
       <div class="flex-horiz" id="credits">
       <section>
-        <span class="info">Maintained By:</span>
+        <span class="info">Maintainer</span>
         <div class="flex-horiz">
           <button class="credit button" id="https://github.com/Waakul/">
-            <img src="/img/waakul_90x90.png"/>
+            <img src="/img/waakul_90x90.png" alt="">
             <span class="credit-name">Waakul</span>
           </button>
         </div>
       </section>
       <section>
-        <span class="info">Developed from:</span>
+        <span class="info">Based on</span>
         <div class="flex-horiz">
-          <button class="credit button original-credit" id="https://github.com/BlockliveScratch/blocklive-legacy/">
-            <img src="/img/bl-128.png"/>
-            <span class="credit-name">Original project <span class="credit-authors">by <a href="https://github.com/meechapooch">ilhp10</a> and <a href="https://github.com/rgantzos">rgantzos</a></span></span>
-          </button>
+          <div class="credit original-credit">
+            <img src="/img/bl-128.png" alt="">
+            <span class="credit-name"><a href="https://github.com/BlockliveScratch/blocklive-legacy/" target="_blank" rel="noopener noreferrer">Blocklive</a> <span class="credit-authors">by <a href="https://github.com/meechapooch" target="_blank" rel="noopener noreferrer">ilhp10</a> and <a href="https://github.com/rgantzos" target="_blank" rel="noopener noreferrer">rgantzos</a></span></span>
+          </div>
         </div>
       </section>
     </div>
@@ -163,8 +151,8 @@
         </a>
 
         <a id="link-donate" href="#">
-          <img src="/img/kofi.png"/>
-          <span>Please Donate</span>
+          <img src="/img/kofi.png" alt="">
+          <span>Donate</span>
         </a>
       </div>
     </footer>

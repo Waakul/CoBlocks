@@ -8,7 +8,7 @@
     --coblocks-border: #cbd5e7;
     --coblocks-danger: #a33939;
     --coblocks-danger-surface: #fff7f7;
-    --coblocks-own-message: linear-gradient(120deg, #dce6f7, #b9cae8);
+    --coblocks-own-message: #dce6f7;
     --coblocks-color-scheme: light;
 }
 
