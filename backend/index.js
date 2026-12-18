@@ -11,6 +11,7 @@ import sanitize from 'sanitize-filename';
 import SessionManager from './utils/sessionManager.js';
 import UserManager from './utils/userManager.js';
 import * as fileStorageUtils from './utils/fileStorage.js';
+import { listRedundantKeys } from './utils/redundantStorage.js';
 import { countRecentShared, installRecentDataJobs, recordPopup, saveRecent } from './utils/recentUsers.js';
 import { setPaths, authenticate, fullAuthenticate } from './utils/scratch-auth.js';
 import { reconcileProjectReferences, userOwnsProject } from './utils/projectAccess.js';
@@ -80,9 +81,10 @@ app.use((req, res, next) => {
 });
 
 console.log('Booting server... Projects will load when requested.');
-fileStorageUtils.initializeStorageRecovery();
+// Load and recover records on demand so large stores do not block startup.
 const savedLastId = Number(fs.existsSync(fileStorageUtils.lastIdPath) ? fs.readFileSync(fileStorageUtils.lastIdPath, 'utf8') : 0);
-const lastId = fs.readdirSync(fileStorageUtils.projectStoragePath).reduce((max, name) => {
+const projectIds = [...fs.readdirSync(fileStorageUtils.projectStoragePath), ...listRedundantKeys('projects')];
+const lastId = projectIds.reduce((max, name) => {
     const id = Number(name);
     return Number.isSafeInteger(id) ? Math.max(max, id) : max;
 }, Number.isSafeInteger(savedLastId) ? savedLastId : 0);
